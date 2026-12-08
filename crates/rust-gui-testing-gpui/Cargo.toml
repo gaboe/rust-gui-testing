@@ -31,6 +31,9 @@ image = { version = "=0.25.10", default-features = false, features = ["png"], op
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-apple = { package = "gpui-pre-apple", version = "=0.3.16", features = ["font-kit", "test-support"], optional = true }
 
+[dev-dependencies]
+gpui-component = "=0.13.0"
+
 [[example]]
 name = "counter"
 required-features = ["driver"]
