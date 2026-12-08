@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 
 /// Wait limit of `wait_for` when the step gives no `timeout_ms`.
 pub const DEFAULT_WAIT_MS: u64 = 5000;
@@ -16,15 +18,18 @@ pub enum Step {
     Type { selector: String, text: String },
     /// `{"key": "<keystroke>"}`, for example `cmd-f`.
     Key(String),
-    /// `{"scroll": ["<selector>", dx, dy]}`, distances in points.
+    /// `{"scroll": ["<selector>", dx, dy]}`, distances in points. Both
+    /// drivers read them the same way: `dy > 0` reveals content further
+    /// down, `dx > 0` content further right. A non-zero distance on an axis
+    /// the target cannot scroll is a failed step.
     Scroll { selector: String, dx: f64, dy: f64 },
     /// `{"hover": "<selector>"}`
     Hover(String),
     /// `{"wait_for": "<selector>", "timeout_ms": 5000}`
     WaitFor { selector: String, timeout_ms: u64 },
-    /// `{"tree": "<name>"}`: write the element tree as `tree-<name>.json`.
+    /// `{"tree": "<name>"}`: write the element tree as `<step>-tree-<name>.json`.
     Tree(String),
-    /// `{"png": "<name>"}`: write the screen as `<name>.png` where the backend renders.
+    /// `{"png": "<name>"}`: write the screen as `<step>-<name>.png` where the backend renders.
     Png(String),
 }
 
@@ -69,10 +74,10 @@ fn err(message: impl Into<String>) -> ScriptError {
 }
 
 impl Script {
-    /// Parses the script text. Unknown ops, a wrong number of values and a
-    /// wrong type are errors: nothing is guessed.
+    /// Parses the script text. Unknown ops, a wrong number of values, a
+    /// wrong type and a duplicate object key are errors: nothing is guessed.
     pub fn parse(text: &str) -> Result<Self, ScriptError> {
-        let root: Value = serde_json::from_str(text).map_err(|e| err(format!("not JSON: {e}")))?;
+        let Strict(root) = serde_json::from_str(text).map_err(|e| err(format!("bad JSON: {e}")))?;
         let object = root
             .as_object()
             .ok_or_else(|| err("the script must be a JSON object"))?;
@@ -95,6 +100,73 @@ impl Script {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Script { size, steps })
+    }
+}
+
+/// A JSON value that refuses a duplicate object key. `serde_json::Value`
+/// keeps the last of two equal keys, so `{"press": "a", "press": "b"}` would
+/// pass for one op and run another one than the first the writer sees.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Any;
+
+        impl<'de> Visitor<'de> for Any {
+            type Value = Strict;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Strict, E> {
+                Ok(Strict(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Strict, E> {
+                Ok(Strict(Value::from(value)))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Strict, E> {
+                Ok(Strict(Value::from(value)))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Strict, E> {
+                Number::from_f64(value)
+                    .map(|number| Strict(Value::Number(number)))
+                    .ok_or_else(|| E::custom("number out of range"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Strict, E> {
+                Ok(Strict(Value::String(value.to_owned())))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Strict, E> {
+                Ok(Strict(Value::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Strict(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Strict(Value::Array(items)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+                let mut object = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate key `{key}`")));
+                    }
+                    let Strict(value) = map.next_value()?;
+                    object.insert(key, value);
+                }
+                Ok(Strict(Value::Object(object)))
+            }
+        }
+
+        deserializer.deserialize_any(Any)
     }
 }
 
@@ -232,6 +304,24 @@ mod tests {
                 timeout_ms: DEFAULT_WAIT_MS
             }
         );
+    }
+
+    #[test]
+    fn rejects_a_duplicate_key_in_a_step() {
+        let error = Script::parse(r#"{"steps": [{"press": "id:missing", "press": "id:inc"}]}"#)
+            .expect_err("duplicate key");
+        assert!(error.0.contains("duplicate key `press`"), "{}", error.0);
+    }
+
+    #[test]
+    fn rejects_a_duplicate_steps_or_size_key() {
+        let steps = Script::parse(r#"{"steps": [{"press": "a"}], "steps": []}"#);
+        assert!(steps.is_err(), "two steps lists");
+        let size = Script::parse(r#"{"size": [1, 1], "size": [2, 2], "steps": []}"#);
+        assert!(size.is_err(), "two sizes");
+        let nested =
+            Script::parse(r#"{"steps": [{"scroll": ["a", 0, 1], "scroll": ["b", 0, 1]}]}"#);
+        assert!(nested.is_err(), "nested object");
     }
 
     #[test]

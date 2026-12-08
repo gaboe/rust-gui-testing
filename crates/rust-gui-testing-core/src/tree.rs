@@ -13,16 +13,26 @@ pub struct Tree {
     pub backend: String,
     /// The name of the `tree` step.
     pub step: String,
+    /// The window's size in logical points: the area every `frame` is measured against.
+    pub viewport: Viewport,
     pub nodes: Vec<Node>,
 }
 
+/// The window's size in logical points.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Viewport {
+    pub w: f64,
+    pub h: f64,
+}
+
 impl Tree {
-    /// An empty tree of `backend` taken at `step`.
-    pub fn new(backend: &str, step: &str, nodes: Vec<Node>) -> Self {
+    /// A tree of `backend` taken at `step` in a window of `viewport`.
+    pub fn new(backend: &str, step: &str, viewport: Viewport, nodes: Vec<Node>) -> Self {
         Tree {
             schema: SCHEMA.to_owned(),
             backend: backend.to_owned(),
             step: step.to_owned(),
+            viewport,
             nodes,
         }
     }
@@ -65,16 +75,21 @@ pub struct Node {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    /// `[x, y, width, height]` in logical points from the window's origin.
+    /// `[x, y, width, height]` in logical points from the window's origin. A
+    /// backend that clips (GPUI) writes the visible part: the frame cut to
+    /// the area its parents show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[f64; 4]>,
+    /// Nothing of the node is on screen: an ancestor clips all of it, it is
+    /// invisible, or the backend's selectors do not see it. Steps refuse it.
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
     pub selected: bool,
-    /// A probe painted outside its parent's subtree (a popover or a menu).
+    /// Painted outside its parent's subtree (a popover or a menu). Only a
+    /// backend that can tell sets it; GPUI never does.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deferred: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,6 +104,7 @@ mod tests {
   "schema": "rust-gui-testing/tree@1",
   "backend": "nsh",
   "step": "press id:inc",
+  "viewport": { "w": 390.0, "h": 844.0 },
   "nodes": [
     {
       "id": "11",
@@ -112,6 +128,7 @@ mod tests {
     fn golden_tree_round_trips() {
         let tree: Tree = serde_json::from_str(GOLDEN).expect("golden parses");
         assert_eq!(tree.schema, SCHEMA);
+        assert_eq!(tree.viewport, Viewport { w: 390.0, h: 844.0 });
         let back = serde_json::to_string(&tree).expect("serializes");
         let again: Tree = serde_json::from_str(&back).expect("reparses");
         assert_eq!(again, tree);

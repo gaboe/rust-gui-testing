@@ -5,6 +5,7 @@
     { "wait_for": "text:Count: 1" },
     { "type": ["id:name", "Ada"] },
     { "wait_for": "text:Hello, Ada" },
+    { "scroll": ["id:list", 0, 40] },
     { "tree": "after-add" },
     { "png": "after-add" }
   ]

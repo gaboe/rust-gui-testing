@@ -1,5 +1,7 @@
 //! The run loop: each step goes to the driver, then its outcome is reported.
 
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -18,40 +20,63 @@ pub enum Pictures {
 pub trait Driver {
     /// Runs an action step: press, type, key, scroll, hover or wait_for.
     fn act(&mut self, step: &Step) -> Result<(), String>;
-    /// Dumps the element tree as it is now.
+    /// Dumps the element tree as it is now: the driver draws a fresh frame first.
     fn tree(&mut self, name: &str) -> Result<Tree, String>;
-    /// The screen as PNG bytes, or `None` when the backend has no renderer.
+    /// The screen as it is now (a fresh frame) as PNG bytes, or `None` when
+    /// the backend has no renderer.
     fn png(&mut self) -> Result<Option<Vec<u8>>, String>;
 }
 
-/// Runs every step in order, stopping at the first failure.
+/// Runs every step in order, stopping at the first failure. Each step's report
+/// line goes to `<out>/report.jsonl` as the step ends, then to stdout.
 ///
-/// Exit codes: 0 when every step passed, 1 when a step failed, 2 when the
-/// output directory cannot be written.
+/// Exit codes: 0 when every step passed, 1 when a step failed or stdout
+/// closed, 2 when the output directory or `report.jsonl` cannot be written.
 pub fn run(driver: &mut dyn Driver, script: &Script, out: &Path, pictures: Pictures) -> ExitCode {
+    run_to(driver, script, out, pictures, &mut std::io::stdout().lock())
+}
+
+/// [`run`] with the report lines going to `stdout`.
+///
+/// The report file opens before the first step, so an unwritable `out` ends
+/// the run before the app has done anything. A write error on `stdout` (a
+/// reader that closed the pipe) ends the run with code 1; every step that ran
+/// is in `report.jsonl` by then.
+pub fn run_to(
+    driver: &mut dyn Driver,
+    script: &Script,
+    out: &Path,
+    pictures: Pictures,
+    stdout: &mut dyn Write,
+) -> ExitCode {
     if let Err(error) = std::fs::create_dir_all(out) {
         eprintln!("cannot create {}: {error}", out.display());
         return ExitCode::from(2);
     }
-    let mut code = ExitCode::SUCCESS;
-    let mut journal = String::new();
+    let report_path = out.join("report.jsonl");
+    let mut journal = match File::create(&report_path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("cannot write {}: {error}", report_path.display());
+            return ExitCode::from(2);
+        }
+    };
     for (index, step) in script.steps.iter().enumerate() {
         let report = run_step(driver, step, index + 1, out, pictures);
         let line = report.to_line();
-        println!("{line}");
-        journal.push_str(&line);
-        journal.push('\n');
+        if let Err(error) = writeln!(journal, "{line}").and_then(|()| journal.flush()) {
+            eprintln!("cannot write {}: {error}", report_path.display());
+            return ExitCode::from(2);
+        }
+        if let Err(error) = writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+            eprintln!("cannot write the report to stdout: {error}");
+            return ExitCode::from(1);
+        }
         if !report.ok {
-            code = ExitCode::from(1);
-            break;
+            return ExitCode::from(1);
         }
     }
-    let report_path = out.join("report.jsonl");
-    if let Err(error) = std::fs::write(&report_path, journal) {
-        eprintln!("cannot write {}: {error}", report_path.display());
-        return ExitCode::from(2);
-    }
-    code
+    ExitCode::SUCCESS
 }
 
 fn run_step(
@@ -70,8 +95,12 @@ fn run_step(
         error: None,
     };
     let outcome = match step {
-        Step::Tree(name) => tree_step(driver, name, out).map(|path| report.tree = Some(path)),
-        Step::Png(name) => png_step(driver, name, out, pictures).map(|path| report.png = path),
+        Step::Tree(name) => {
+            tree_step(driver, name, number, out).map(|path| report.tree = Some(path))
+        }
+        Step::Png(name) => {
+            png_step(driver, name, number, out, pictures).map(|path| report.png = path)
+        }
         action => driver.act(action),
     };
     if let Err(error) = outcome {
@@ -81,9 +110,14 @@ fn run_step(
     report
 }
 
-fn tree_step(driver: &mut dyn Driver, name: &str, out: &Path) -> Result<String, String> {
+fn tree_step(
+    driver: &mut dyn Driver,
+    name: &str,
+    number: usize,
+    out: &Path,
+) -> Result<String, String> {
     let tree = driver.tree(name)?;
-    let path = out.join(format!("tree-{}.json", file_stem(name)));
+    let path = out.join(format!("{number:03}-tree-{}.json", file_stem(name)));
     let text = serde_json::to_string_pretty(&tree).map_err(|e| e.to_string())?;
     std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path.display().to_string())
@@ -92,6 +126,7 @@ fn tree_step(driver: &mut dyn Driver, name: &str, out: &Path) -> Result<String, 
 fn png_step(
     driver: &mut dyn Driver,
     name: &str,
+    number: usize,
     out: &Path,
     pictures: Pictures,
 ) -> Result<Option<String>, String> {
@@ -101,7 +136,7 @@ fn png_step(
     let Some(bytes) = driver.png()? else {
         return Ok(None);
     };
-    let path = out.join(format!("{}.png", file_stem(name)));
+    let path = out.join(format!("{number:03}-{}.png", file_stem(name)));
     std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(Some(path.display().to_string()))
 }
@@ -122,7 +157,7 @@ pub fn file_stem(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::Node;
+    use crate::tree::{Node, Viewport};
 
     struct Fake {
         fail_on: Option<&'static str>,
@@ -141,6 +176,7 @@ mod tests {
             Ok(Tree::new(
                 "fake",
                 name,
+                Viewport { w: 10.0, h: 10.0 },
                 vec![Node {
                     id: "1".into(),
                     kind: "View".into(),
@@ -170,8 +206,8 @@ mod tests {
         let code = run(&mut driver, &s, dir.path(), Pictures::Write);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(driver.acted, ["press"]);
-        assert!(dir.path().join("tree-after_add.json").exists());
-        assert!(dir.path().join("after-add.png").exists());
+        assert!(dir.path().join("002-tree-after_add.json").exists());
+        assert!(dir.path().join("003-after-add.png").exists());
         let journal = std::fs::read_to_string(dir.path().join("report.jsonl")).expect("report");
         assert_eq!(journal.lines().count(), 3);
     }
@@ -186,10 +222,124 @@ mod tests {
         let s = script(r#"{"steps": [{"press": "id:missing"}, {"png": "late"}]}"#);
         let code = run(&mut driver, &s, dir.path(), Pictures::Skip);
         assert_eq!(code, ExitCode::from(1));
-        assert!(!dir.path().join("late.png").exists());
+        assert!(!dir.path().join("002-late.png").exists());
         let journal = std::fs::read_to_string(dir.path().join("report.jsonl")).expect("report");
         assert_eq!(journal.lines().count(), 1);
         assert!(journal.contains("no node matches"));
+    }
+
+    #[test]
+    fn two_steps_with_one_name_write_two_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut driver = Fake {
+            fail_on: None,
+            acted: Vec::new(),
+        };
+        let s = script(
+            r#"{"steps": [{"tree": "after add"}, {"press": "id:inc"}, {"tree": "after_add"}, {"png": "x"}, {"png": "x"}]}"#,
+        );
+        let code = run(&mut driver, &s, dir.path(), Pictures::Write);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "001-tree-after_add.json",
+                "003-tree-after_add.json",
+                "004-x.png",
+                "005-x.png",
+                "report.jsonl"
+            ]
+        );
+    }
+
+    /// A stdout whose reader went away.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_stdout_ends_the_run_with_one_and_keeps_the_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut driver = Fake {
+            fail_on: None,
+            acted: Vec::new(),
+        };
+        let s = script(r#"{"steps": [{"press": "id:a"}, {"press": "id:b"}]}"#);
+        let code = run_to(&mut driver, &s, dir.path(), Pictures::Write, &mut Closed);
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(
+            driver.acted,
+            ["press"],
+            "the run stops at the first lost line"
+        );
+        let journal = std::fs::read_to_string(dir.path().join("report.jsonl")).expect("report");
+        assert_eq!(
+            journal.lines().count(),
+            1,
+            "the finished step is in the file"
+        );
+    }
+
+    #[test]
+    fn the_report_file_grows_with_each_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut driver = Fake {
+            fail_on: Some("hover"),
+            acted: Vec::new(),
+        };
+        let s = script(r#"{"steps": [{"press": "id:a"}, {"hover": "id:b"}, {"press": "id:c"}]}"#);
+        let code = run_to(
+            &mut driver,
+            &s,
+            dir.path(),
+            Pictures::Write,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(1));
+        let journal = std::fs::read_to_string(dir.path().join("report.jsonl")).expect("report");
+        assert_eq!(
+            journal.lines().count(),
+            2,
+            "the failing step is reported too"
+        );
+    }
+
+    #[test]
+    fn an_unwritable_report_path_fails_before_any_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("report.jsonl")).expect("a directory in the way");
+        let mut driver = Fake {
+            fail_on: None,
+            acted: Vec::new(),
+        };
+        let s = script(r#"{"steps": [{"press": "id:a"}]}"#);
+        let code = run_to(
+            &mut driver,
+            &s,
+            dir.path(),
+            Pictures::Write,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert!(driver.acted.is_empty(), "no step ran");
     }
 
     #[test]

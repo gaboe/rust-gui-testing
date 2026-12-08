@@ -1,180 +1,528 @@
-//! The probe: an element wrapper that records its id, bounds and parent in every frame.
+//! The probe: a tag an app puts on an element so an agent can find it.
+//!
+//! With the `driver` feature off (app builds) a probe is the element itself:
+//! `Probe<E>` turns into `E::Element` and every setter does nothing, so a
+//! shipped app pays nothing. With it on (tests, the headless driver) a probe
+//! records its id, bounds, visible area and parent in each frame the driver
+//! draws, and does nothing in any other frame.
 
-use std::cell::{Cell, RefCell};
+use gpui::{IntoElement, SharedString};
 
-use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, SharedString, Window,
-};
-
-/// One probe of the last frame. `parent` indexes the same list.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProbeNode {
-    pub id: String,
-    pub parent: Option<usize>,
-    pub bounds: Bounds<Pixels>,
-    pub text: Option<String>,
-    pub label: Option<String>,
-    pub role: Option<String>,
-    pub disabled: bool,
-    /// Painted with no probe around it, after the first top-level probe.
-    pub deferred: bool,
+/// A string a probe records: a literal, a string that exists already, or a
+/// closure that builds it. A closure runs only while a frame records, so an
+/// id such as `format!("row-{pid}")` costs nothing in any other frame.
+pub trait Lazy {
+    fn build(self) -> SharedString;
 }
 
-thread_local! {
-    static RECORDING: Cell<bool> = const { Cell::new(false) };
-    static FRAME: RefCell<Vec<ProbeNode>> = const { RefCell::new(Vec::new()) };
-    static OPEN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+impl Lazy for &'static str {
+    fn build(self) -> SharedString {
+        SharedString::from(self)
+    }
 }
 
-/// Starts recording the probes of the next paint. Only the driver calls it.
-#[cfg(feature = "driver")]
-pub(crate) fn begin_frame() {
-    FRAME.with(|frame| frame.borrow_mut().clear());
-    OPEN.with(|open| open.borrow_mut().clear());
-    RECORDING.with(|recording| recording.set(true));
+impl Lazy for String {
+    fn build(self) -> SharedString {
+        SharedString::from(self)
+    }
 }
 
-/// Stops recording and returns the probes of the paint.
-#[cfg(feature = "driver")]
-pub(crate) fn end_frame() -> Vec<ProbeNode> {
-    RECORDING.with(|recording| recording.set(false));
-    OPEN.with(|open| open.borrow_mut().clear());
-    FRAME.with(|frame| std::mem::take(&mut *frame.borrow_mut()))
+impl Lazy for SharedString {
+    fn build(self) -> SharedString {
+        self
+    }
 }
 
-fn recording() -> bool {
-    RECORDING.with(Cell::get)
-}
-
-/// An element with a probe tag. Build it with `ProbeExt::probe`.
-pub struct Probe {
-    id: SharedString,
-    text: Option<SharedString>,
-    label: Option<SharedString>,
-    role: Option<SharedString>,
-    disabled: bool,
-    child: AnyElement,
+impl<F: FnOnce() -> String> Lazy for F {
+    fn build(self) -> SharedString {
+        SharedString::from(self())
+    }
 }
 
 /// Adds `.probe(id)` to every element.
 pub trait ProbeExt: IntoElement + Sized {
     /// Tags the element with `id`. Ids are the app's own names, unique per window.
-    fn probe(self, id: impl Into<SharedString>) -> Probe {
-        Probe {
-            id: id.into(),
-            text: None,
-            label: None,
-            role: None,
-            disabled: false,
-            child: self.into_any_element(),
-        }
+    fn probe(self, id: impl Lazy) -> Probe<Self> {
+        Probe::new(self, id)
     }
 }
 
 impl<T: IntoElement> ProbeExt for T {}
 
-impl Probe {
-    /// The text the agent reads for this element.
-    pub fn text(mut self, text: impl Into<SharedString>) -> Self {
-        self.text = Some(text.into());
-        self
-    }
+#[cfg(not(feature = "driver"))]
+pub use off::Probe;
+#[cfg(feature = "driver")]
+pub use on::{Probe, ProbeElement, ProbeNode};
+#[cfg(feature = "driver")]
+pub(crate) use on::{begin_frame, end_frame};
 
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
+/// The probe of an app build: the element, unchanged.
+#[cfg(not(feature = "driver"))]
+mod off {
+    use gpui::IntoElement;
 
-    /// A role name such as `button`. It is recorded in the tree only.
-    pub fn role(mut self, role: impl Into<SharedString>) -> Self {
-        self.role = Some(role.into());
-        self
-    }
+    use super::Lazy;
 
-    /// Marks the element disabled: it takes no presses.
-    pub fn disabled(mut self) -> Self {
-        self.disabled = true;
-        self
-    }
-}
+    /// An element with a probe tag. Build it with `ProbeExt::probe`.
+    pub struct Probe<E>(E);
 
-impl IntoElement for Probe {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl Element for Probe {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if !recording() {
-            self.child.prepaint(window, cx);
-            return;
+    impl<E: IntoElement> Probe<E> {
+        pub(super) fn new(child: E, _id: impl Lazy) -> Self {
+            Self(child)
         }
-        let parent = OPEN.with(|open| open.borrow().last().copied());
-        let index = FRAME.with(|frame| {
-            let mut frame = frame.borrow_mut();
-            let deferred = parent.is_none() && !frame.is_empty();
-            frame.push(ProbeNode {
-                id: self.id.to_string(),
-                parent,
-                bounds,
-                text: self.text.as_ref().map(ToString::to_string),
-                label: self.label.as_ref().map(ToString::to_string),
-                role: self.role.as_ref().map(ToString::to_string),
-                disabled: self.disabled,
-                deferred,
-            });
-            frame.len() - 1
-        });
-        OPEN.with(|open| open.borrow_mut().push(index));
-        self.child.prepaint(window, cx);
-        OPEN.with(|open| {
-            open.borrow_mut().pop();
-        });
+
+        /// The text the agent reads for this element.
+        #[must_use]
+        pub fn text(self, _text: impl Lazy) -> Self {
+            self
+        }
+
+        #[must_use]
+        pub fn label(self, _label: impl Lazy) -> Self {
+            self
+        }
+
+        /// A role name such as `button` or `textbox`.
+        #[must_use]
+        pub fn role(self, _role: impl Lazy) -> Self {
+            self
+        }
+
+        /// The value of a text field: what `type` changes.
+        #[must_use]
+        pub fn value(self, _value: impl Lazy) -> Self {
+            self
+        }
+
+        /// Marks the element disabled: presses and typing fail on it.
+        #[must_use]
+        pub fn disabled(self) -> Self {
+            self
+        }
+
+        /// Declares that the element scrolls horizontally: `scroll` steps may use `dx`.
+        #[must_use]
+        pub fn scroll_x(self) -> Self {
+            self
+        }
+
+        /// Declares that the element scrolls vertically: `scroll` steps may use `dy`.
+        #[must_use]
+        pub fn scroll_y(self) -> Self {
+            self
+        }
     }
 
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
+    impl<E: IntoElement> IntoElement for Probe<E> {
+        type Element = E::Element;
+
+        fn into_element(self) -> E::Element {
+            self.0.into_element()
+        }
+    }
+}
+
+#[cfg(feature = "driver")]
+mod on {
+    use std::cell::{Cell, RefCell};
+
+    use gpui::{
+        A11ySubtreeBuilder, App, Bounds, Element, ElementId, GlobalElementId, Hitbox,
+        HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, SharedString, Window,
+        accesskit,
+    };
+
+    use super::Lazy;
+
+    /// The hit area a probe left in a frame. Two frames compare equal whatever
+    /// the hitbox ids are: only geometry decides whether a frame is stable.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Hit(pub(crate) Hitbox);
+
+    impl PartialEq for Hit {
+        fn eq(&self, _: &Self) -> bool {
+            true
+        }
+    }
+
+    /// One probe of the last frame. `parent` indexes the same list.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ProbeNode {
+        pub id: String,
+        pub parent: Option<usize>,
+        /// The element's whole box, even the part its parents clip away.
+        pub bounds: Bounds<Pixels>,
+        /// `bounds` cut to what the element's parents show (their content masks
+        /// and the window). Empty when nothing of the element is on screen.
+        pub visible: Bounds<Pixels>,
+        pub text: Option<String>,
+        pub label: Option<String>,
+        pub role: Option<String>,
+        pub value: Option<String>,
+        pub disabled: bool,
+        /// The probe declares that the element scrolls horizontally.
+        pub scroll_x: bool,
+        /// The probe declares that the element scrolls vertically.
+        pub scroll_y: bool,
+        /// A hit area over `bounds`, inserted after the children's: GPUI's own
+        /// hit test says whether a click at a point reaches the probe or an
+        /// element that blocks the mouse in front of it.
+        pub(crate) hit: Option<Hit>,
+    }
+
+    impl ProbeNode {
+        /// Nothing of the element is on screen.
+        pub fn hidden(&self) -> bool {
+            self.visible.is_empty()
+        }
+    }
+
+    thread_local! {
+        static RECORDING: Cell<bool> = const { Cell::new(false) };
+        static FRAME: RefCell<Vec<ProbeNode>> = const { RefCell::new(Vec::new()) };
+        static OPEN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Starts recording the probes of the next paint. Only the driver calls it.
+    pub(crate) fn begin_frame() {
+        FRAME.with(|frame| frame.borrow_mut().clear());
+        OPEN.with(|open| open.borrow_mut().clear());
+        RECORDING.with(|recording| recording.set(true));
+    }
+
+    /// Stops recording and returns the probes of the paint.
+    pub(crate) fn end_frame() -> Vec<ProbeNode> {
+        RECORDING.with(|recording| recording.set(false));
+        OPEN.with(|open| open.borrow_mut().clear());
+        FRAME.with(|frame| std::mem::take(&mut *frame.borrow_mut()))
+    }
+
+    fn recording() -> bool {
+        RECORDING.with(Cell::get)
+    }
+
+    /// What a probe records. It exists only for an element built in a frame
+    /// that records.
+    #[derive(Debug)]
+    struct Tag {
+        id: SharedString,
+        text: Option<SharedString>,
+        label: Option<SharedString>,
+        role: Option<SharedString>,
+        value: Option<SharedString>,
+        disabled: bool,
+        scroll_x: bool,
+        scroll_y: bool,
+    }
+
+    /// An element with a probe tag. Build it with `ProbeExt::probe`.
+    pub struct Probe<E> {
+        child: E,
+        tag: Option<Tag>,
+    }
+
+    impl<E: IntoElement> Probe<E> {
+        pub(super) fn new(child: E, id: impl Lazy) -> Self {
+            let tag = recording().then(|| Tag {
+                id: id.build(),
+                text: None,
+                label: None,
+                role: None,
+                value: None,
+                disabled: false,
+                scroll_x: false,
+                scroll_y: false,
+            });
+            Self { child, tag }
+        }
+
+        /// The text the agent reads for this element.
+        #[must_use]
+        pub fn text(mut self, text: impl Lazy) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.text = Some(text.build());
+            }
+            self
+        }
+
+        #[must_use]
+        pub fn label(mut self, label: impl Lazy) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.label = Some(label.build());
+            }
+            self
+        }
+
+        /// A role name such as `button` or `textbox`.
+        #[must_use]
+        pub fn role(mut self, role: impl Lazy) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.role = Some(role.build());
+            }
+            self
+        }
+
+        /// The value of a text field: what `type` changes.
+        #[must_use]
+        pub fn value(mut self, value: impl Lazy) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.value = Some(value.build());
+            }
+            self
+        }
+
+        /// Marks the element disabled: presses and typing fail on it.
+        #[must_use]
+        pub fn disabled(mut self) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.disabled = true;
+            }
+            self
+        }
+
+        /// Declares that the element scrolls horizontally: `scroll` steps may use `dx`.
+        #[must_use]
+        pub fn scroll_x(mut self) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.scroll_x = true;
+            }
+            self
+        }
+
+        /// Declares that the element scrolls vertically: `scroll` steps may use `dy`.
+        #[must_use]
+        pub fn scroll_y(mut self) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.scroll_y = true;
+            }
+            self
+        }
+
+        /// Whether this probe records. Tests use it to check an idle probe.
+        pub fn is_tagged(&self) -> bool {
+            self.tag.is_some()
+        }
+    }
+
+    impl<E: IntoElement> IntoElement for Probe<E> {
+        type Element = ProbeElement<E::Element>;
+
+        fn into_element(self) -> Self::Element {
+            ProbeElement {
+                child: self.child.into_element(),
+                tag: self.tag,
+            }
+        }
+    }
+
+    /// The element of a `Probe`: it hands every phase to the child as it is
+    /// and, with a tag, records the probe in prepaint.
+    pub struct ProbeElement<El> {
+        child: El,
+        tag: Option<Tag>,
+    }
+
+    impl<El: Element> IntoElement for ProbeElement<El> {
+        type Element = Self;
+
+        fn into_element(self) -> Self {
+            self
+        }
+    }
+
+    impl<El: Element> Element for ProbeElement<El> {
+        type RequestLayoutState = El::RequestLayoutState;
+        type PrepaintState = El::PrepaintState;
+
+        fn id(&self) -> Option<ElementId> {
+            self.child.id()
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            self.child.source_location()
+        }
+
+        fn request_layout(
+            &mut self,
+            id: Option<&GlobalElementId>,
+            inspector_id: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            self.child.request_layout(id, inspector_id, window, cx)
+        }
+
+        fn prepaint(
+            &mut self,
+            id: Option<&GlobalElementId>,
+            inspector_id: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            request_layout: &mut Self::RequestLayoutState,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Self::PrepaintState {
+            let Some(tag) = self.tag.as_ref().filter(|_| recording()) else {
+                return self
+                    .child
+                    .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+            };
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            let parent = OPEN.with(|open| open.borrow().last().copied());
+            let index = FRAME.with(|frame| {
+                let mut frame = frame.borrow_mut();
+                frame.push(ProbeNode {
+                    id: tag.id.to_string(),
+                    parent,
+                    bounds,
+                    visible,
+                    text: tag.text.as_ref().map(ToString::to_string),
+                    label: tag.label.as_ref().map(ToString::to_string),
+                    role: tag.role.as_ref().map(ToString::to_string),
+                    value: tag.value.as_ref().map(ToString::to_string),
+                    disabled: tag.disabled,
+                    scroll_x: tag.scroll_x,
+                    scroll_y: tag.scroll_y,
+                    hit: None,
+                });
+                frame.len() - 1
+            });
+            OPEN.with(|open| open.borrow_mut().push(index));
+            let state = self
+                .child
+                .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+            OPEN.with(|open| {
+                open.borrow_mut().pop();
+            });
+            // Inserted after the children's hit areas, so a child that blocks
+            // the mouse does not hide the probe from its own click.
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            FRAME.with(|frame| {
+                if let Some(node) = frame.borrow_mut().get_mut(index) {
+                    node.hit = Some(Hit(hitbox));
+                }
+            });
+            state
+        }
+
+        fn paint(
+            &mut self,
+            id: Option<&GlobalElementId>,
+            inspector_id: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            request_layout: &mut Self::RequestLayoutState,
+            prepaint: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            self.child.paint(
+                id,
+                inspector_id,
+                bounds,
+                request_layout,
+                prepaint,
+                window,
+                cx,
+            );
+        }
+
+        fn a11y_role(&self) -> Option<accesskit::Role> {
+            self.child.a11y_role()
+        }
+
+        fn write_a11y_info(&self, node: &mut accesskit::Node) {
+            self.child.write_a11y_info(node);
+        }
+
+        fn a11y_synthetic_children(
+            &mut self,
+            prepaint: &mut Self::PrepaintState,
+            builder: &mut A11ySubtreeBuilder,
+        ) {
+            self.child.a11y_synthetic_children(prepaint, builder);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "driver"))]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::div;
+
+    use super::*;
+
+    #[test]
+    fn an_idle_probe_builds_no_strings_and_keeps_no_tag() {
+        let built = Cell::new(0_u32);
+        let probe = div()
+            .probe(|| {
+                built.set(built.get() + 1);
+                "row-1".to_owned()
+            })
+            .text(|| {
+                built.set(built.get() + 1);
+                "one".to_owned()
+            })
+            .role(|| {
+                built.set(built.get() + 1);
+                "button".to_owned()
+            })
+            .disabled();
+        assert!(!probe.is_tagged(), "no frame records here");
+        assert_eq!(built.get(), 0, "no closure ran");
+    }
+
+    #[test]
+    fn a_recording_probe_builds_its_strings_once() {
+        let built = Cell::new(0_u32);
+        begin_frame();
+        let probe = div()
+            .probe(|| {
+                built.set(built.get() + 1);
+                "row-1".to_owned()
+            })
+            .text("one");
+        let tagged = probe.is_tagged();
+        end_frame();
+        assert!(tagged);
+        assert_eq!(built.get(), 1);
+    }
+}
+
+/// The app build: a probe is the element itself.
+#[cfg(all(test, not(feature = "driver")))]
+mod app_build_tests {
+    use std::any::TypeId;
+
+    use gpui::{Div, InteractiveElement, IntoElement, Stateful, div};
+
+    use super::*;
+
+    fn element_type<E: IntoElement>(_: &E) -> TypeId
+    where
+        E::Element: 'static,
+    {
+        TypeId::of::<E::Element>()
+    }
+
+    #[test]
+    fn a_probe_turns_into_the_element_it_wraps() {
+        let plain: Stateful<Div> = div().id("x");
+        let probed = div().id("x").probe("x").text("t").role("button").disabled();
+        assert_eq!(
+            element_type(&plain),
+            element_type(&probed),
+            "same element type: no wrapper element in an app build"
+        );
+    }
+
+    #[test]
+    fn a_probe_runs_no_closure() {
+        let probe = div().probe(unreachable_id).text(unreachable_id);
+        let _ = probe.into_element();
+    }
+
+    fn unreachable_id() -> String {
+        std::process::abort()
     }
 }

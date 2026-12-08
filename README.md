@@ -8,7 +8,7 @@ backend renders one.
 | --- | --- |
 | `rust-gui-testing-core` | Script, tree and report formats, the run loop, the CLI. No GUI dependencies. |
 | `rust-gui-testing-nsh` | Driver for nsh apps on the nsh engine. Tree from `layout_nodes`. No PNG (nsh has no headless renderer). |
-| `rust-gui-testing-gpui` | Driver for GPUI apps on the headless test platform. `ProbeExt::probe` tags elements. PNG on macOS. |
+| `rust-gui-testing-gpui` | Driver for GPUI apps on the headless test platform. `ProbeExt::probe` tags elements. PNG on macOS. With the `driver` feature off (app builds) a probe is the element itself and costs nothing. |
 
 ## Run a script
 
@@ -17,9 +17,15 @@ cargo run -p rust-gui-testing-gpui --example counter -- \
   --script crates/rust-gui-testing-gpui/examples/counter.json --out /tmp/rgt-gpui
 ```
 
-Each step prints one JSON line on stdout and in `<out>/report.jsonl`. Exit codes:
-0 every step passed, 1 a step failed (the run stops there), 2 bad arguments,
-a bad script, or a driver that cannot start.
+Each step writes one JSON line to `<out>/report.jsonl` as it ends, then prints
+it on stdout. Exit codes: 0 every step passed, 1 a step failed (the run stops
+there) or stdout closed, 2 bad arguments, a bad script (a duplicate key counts),
+a driver that cannot start, or an `--out` where `report.jsonl` cannot be written
+(nothing has run then).
+
+`tree` and `png` steps write `<out>/<step>-tree-<name>.json` and
+`<out>/<step>-<name>.png`, with `<step>` the zero-padded step number, so two steps
+never share a file. Both draw a fresh frame first.
 
 ## Script
 
@@ -28,7 +34,7 @@ a bad script, or a driver that cannot start.
   { "press": "id:inc" },
   { "type": ["id:name", "Ada"] },
   { "key": "cmd-f" },
-  { "scroll": ["id:list", 0, -240] },
+  { "scroll": ["id:list", 0, 240] },
   { "hover": "id:row-3" },
   { "wait_for": "text:Count: 1", "timeout_ms": 5000 },
   { "tree": "after-add" },
@@ -36,9 +42,29 @@ a bad script, or a driver that cannot start.
 ] }
 ```
 
-The tree format is `rust-gui-testing/tree@1`. Selectors follow each backend:
-nsh takes its own selector syntax; GPUI takes `id:`, `text:`, `label:` or a bare
-string (id, then label, then text). A selector must match exactly one element.
+The tree format is `rust-gui-testing/tree@1`: the window's `viewport` and the nodes.
+Selectors follow each backend: nsh takes its own selector syntax; GPUI takes `id:`,
+`text:`, `label:` or a bare string (id, then label, then text). A step acts on one
+element: zero or several matches on screen fail the step, `wait_for` included.
+
+What a step requires, for both drivers:
+
+- **On screen.** A node carries `hidden: true` when nothing of it shows: a clip
+  cuts all of it, it is invisible, or (nsh) the screen model does not show it. GPUI
+  writes `frame` cut to the visible part. `press`, `hover`, `scroll` and `type`
+  fail on a hidden node, and `wait_for` does not accept one. GPUI aims at the center
+  of the visible part and asks GPUI's own hit test whether the click reaches the
+  probe; an element in front that blocks the mouse fails the step.
+- **Enabled.** `press` and `type` fail on a node marked `disabled` and send nothing.
+- **Typing.** `type` takes a textbox (GPUI: a probe with `role("textbox")` and
+  `value(..)`). Each character must be handled, and the node's `value` must differ
+  afterwards, or the step fails.
+- **Scrolling.** `dy > 0` reveals content further down, `dx > 0` content further
+  right, in both drivers. A non-zero distance on an axis the target cannot scroll
+  fails (nsh knows its scroll views; a GPUI probe declares `scroll_x()` or
+  `scroll_y()`), and so does a scroll that moves nothing.
+- **Waiting.** `wait_for` looks at once, then after each clock step, the last one
+  landing on `timeout_ms`. A timeout of 0 looks once and does not move the clock.
 
 ## Checks
 

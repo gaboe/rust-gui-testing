@@ -12,4 +12,4 @@ pub mod tree;
 
 pub use run::{Driver, run};
 pub use script::{Script, Step};
-pub use tree::{Node, Tree};
+pub use tree::{Node, Tree, Viewport};

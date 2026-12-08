@@ -174,6 +174,27 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_key_exits_two_before_the_driver_starts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("dup.json");
+        std::fs::write(
+            &script,
+            r#"{"steps": [{"press": "id:missing", "press": "id:inc"}]}"#,
+        )
+        .expect("write");
+        let code = main_with(
+            argv(&[
+                "--script",
+                &script.display().to_string(),
+                "--out",
+                &dir.path().display().to_string(),
+            ]),
+            |_| Err("must not start".into()),
+        );
+        assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[test]
     fn bad_script_exits_two_before_the_driver_starts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("bad.json");
