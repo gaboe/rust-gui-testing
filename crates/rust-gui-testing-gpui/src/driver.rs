@@ -183,12 +183,13 @@ impl GpuiDriver {
 
     /// Clicks at the aim. The pointer moves there first and the window is
     /// drawn again the way every step draws it (`frame`), as a real pointer
-    /// does: a hover can change the layout. The new frame must still hold the
-    /// same probe, one that shows and is enabled, and GPUI's hit test of that
-    /// frame must say a click at the aim reaches it; only then the press goes
-    /// out. So a click never lands on an element that took its place. The step
-    /// proves delivery, not an effect: a script waits for the visible result
-    /// with `wait_for`. An interactive element that appears in front of the
+    /// does: a hover can change the layout. The step's own selector must name
+    /// the same probe id again on the new frame, one that shows and is enabled,
+    /// and GPUI's hit test of that frame must say a click at the aim reaches it;
+    /// only then the press goes out. So a click never lands on an element that
+    /// took its place, and a second probe that shares the id does not decide
+    /// which one is pressed. The step proves delivery, not an effect: a script
+    /// waits for the visible result with `wait_for`. An interactive element that appears in front of the
     /// target on hover goes unseen: GPUI has no topmost-hitbox query.
     fn click(&mut self, aim: &Aim, selector: &str) -> Result<(), String> {
         let at = aim.at;
@@ -205,7 +206,13 @@ impl GpuiDriver {
         })?;
         // The hover may have changed the window even when the press does not go.
         self.frame()?;
-        let now = Self::aim_in(&self.nodes, &format!("id:{id}"), Need::Enabled).map_err(moved)?;
+        let now = Self::aim_in(&self.nodes, selector, Need::Enabled).map_err(moved)?;
+        if self.nodes[now.index].id != id {
+            return Err(moved(format!(
+                "`{selector}` now names the probe `{}`",
+                self.nodes[now.index].id
+            )));
+        }
         let aim = Aim { at, ..now };
         self.dispatch(&aim, selector, |window, cx| {
             let _ = window.dispatch_event(

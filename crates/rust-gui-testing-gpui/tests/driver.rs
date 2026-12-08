@@ -1091,3 +1091,106 @@ fn press_on_a_target_an_overlay_covers_on_hover_is_a_known_gap() {
         "the overlay took the click: {outcome:?}"
     );
 }
+
+/// What hovering does to the target's window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// A second probe with the target's id appears below the target.
+    Twin,
+    /// The target's probe is renamed to `Replacement`, keeping its id and place.
+    Rename,
+}
+
+struct Moves {
+    change: Change,
+    hovered: bool,
+    clicks: u32,
+}
+
+impl Render for Moves {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = format!("Clicks {}", self.clicks);
+        let label = if self.hovered && self.change == Change::Rename {
+            "Replacement"
+        } else {
+            "Original"
+        };
+        let twin = (self.hovered && self.change == Change::Twin)
+            .then(|| div().h(px(20.)).child("Twin").probe("dup").label("Twin"));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            // Below the mouse's start at (0, 0): a target under it would count as hovered.
+            .pt(px(100.))
+            .child(
+                div()
+                    .id("target")
+                    .h(px(40.))
+                    .w(px(100.))
+                    .child(clicks.clone())
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.hovered = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .probe("dup")
+                    .label(label)
+                    .text(clicks),
+            )
+            .children(twin)
+    }
+}
+
+fn moves(change: Change) -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| {
+            cx.new(move |_| Moves {
+                change,
+                hovered: false,
+                clicks: 0,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn probe_text_by_label(driver: &GpuiDriver, label: &str) -> Option<String> {
+    driver
+        .probes()
+        .iter()
+        .find(|p| p.label.as_deref() == Some(label))
+        .and_then(|p| p.text.clone())
+}
+
+#[test]
+fn press_by_label_reaches_the_target_when_a_hover_adds_a_probe_with_its_id() {
+    let mut driver = moves(Change::Twin).expect("the window opens");
+    driver
+        .act(&Step::Press("label:Original".into()))
+        .expect("the target keeps its label, so the press reaches it");
+    assert_eq!(
+        probe_text_by_label(&driver, "Original").as_deref(),
+        Some("Clicks 1")
+    );
+}
+
+#[test]
+fn press_refuses_a_probe_that_takes_the_target_id_after_a_hover_with_another_label() {
+    let mut driver = moves(Change::Rename).expect("the window opens");
+    let error = driver
+        .act(&Step::Press("label:Original".into()))
+        .expect_err("the hover renames the probe, so the press has no target");
+    assert!(error.contains("no longer takes a click"), "{error}");
+    assert_eq!(
+        probe_text_by_label(&driver, "Replacement").as_deref(),
+        Some("Clicks 0"),
+        "nothing was clicked"
+    );
+}
