@@ -95,6 +95,20 @@ fn tree_reports_the_viewport() {
 }
 
 #[test]
+fn tree_reports_the_viewport_after_a_resize_through_headless() {
+    let mut driver = start_in(390.0, 600.0).expect("form starts");
+    driver
+        .headless()
+        .set_viewport(Size {
+            width: Points(200.0),
+            height: Points(300.0),
+        })
+        .expect("resize");
+    let tree = driver.tree("resized").expect("tree");
+    assert_eq!((tree.viewport.w, tree.viewport.h), (200.0, 300.0));
+}
+
+#[test]
 fn wait_for_with_several_matches_fails() {
     let mut driver = start().expect("form starts");
     let error = driver

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::run::{Driver, Pictures, run};
+use crate::run::{Driver, Pictures, complain, run};
 use crate::script::Script;
 
 /// Window size used when neither the CLI nor the script gives one.
@@ -51,21 +51,21 @@ where
     let args = match parse_args(args.into_iter().skip(1)) {
         Ok(args) => args,
         Err(message) => {
-            eprintln!("{message}\n{USAGE}");
+            complain(&format!("{message}\n{USAGE}"));
             return ExitCode::from(2);
         }
     };
     let text = match std::fs::read_to_string(&args.script) {
         Ok(text) => text,
         Err(error) => {
-            eprintln!("cannot read {}: {error}", args.script.display());
+            complain(&format!("cannot read {}: {error}", args.script.display()));
             return ExitCode::from(2);
         }
     };
     let script = match Script::parse(&text) {
         Ok(script) => script,
         Err(error) => {
-            eprintln!("bad script {}: {error}", args.script.display());
+            complain(&format!("bad script {}: {error}", args.script.display()));
             return ExitCode::from(2);
         }
     };
@@ -77,7 +77,7 @@ where
     let mut driver = match make_driver(&options) {
         Ok(driver) => driver,
         Err(error) => {
-            eprintln!("cannot start the app: {error}");
+            complain(&format!("cannot start the app: {error}"));
             return ExitCode::from(2);
         }
     };

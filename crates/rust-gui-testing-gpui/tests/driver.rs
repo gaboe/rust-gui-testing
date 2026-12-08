@@ -5,8 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AppContext, Context, Entity, IntoElement, Render, ScrollHandle, Window, div, px, size};
-use gpui_component::Sizable;
+use gpui::{
+    AnyView, AppContext, Context, Entity, IntoElement, Render, ScrollHandle, StyleRefinement,
+    Window, div, px, size,
+};
 use gpui_component::input::{Input, InputState};
 use rust_gui_testing_core::{Driver, Step};
 use rust_gui_testing_gpui::fixture::Counter;
@@ -440,6 +442,7 @@ fn png_is_the_window_at_scale_two() {
 #[derive(Clone, Copy)]
 enum Offset {
     Read,
+    ReadLazily,
     Unread,
 }
 
@@ -459,9 +462,15 @@ impl Render for Scroller {
             .child(div().h(px(400.)))
             .probe("box")
             .scroll_y();
-        let scroll = self.scroll.clone();
         match self.offset {
-            Offset::Read => view.scroll_offset(move || scroll.offset()),
+            Offset::Read => {
+                let scroll = self.scroll.clone();
+                view.scroll_offset(move || scroll.offset())
+            }
+            Offset::ReadLazily => view.scroll_offset_with(|| {
+                let scroll = self.scroll.clone();
+                move || scroll.offset()
+            }),
             Offset::Unread => view,
         }
     }
@@ -498,10 +507,690 @@ fn a_scroll_view_with_no_probed_child_is_judged_by_its_own_offset() {
 }
 
 #[test]
+fn a_scroll_view_with_a_lazy_offset_reader_is_judged_by_its_offset() {
+    let (mut driver, view) = start_scroller(Offset::ReadLazily).expect("the scroll view opens");
+    driver
+        .act(&scroll("box", 0.0, 40.0))
+        .expect("the view scrolls down");
+    assert_eq!(f32::from(view.offset().y), -40.0, "the view moved up by 40");
+    driver
+        .act(&scroll("box", 0.0, -40.0))
+        .expect("scroll back to the top");
+    let error = driver
+        .act(&scroll("box", 0.0, -40.0))
+        .expect_err("already at the top");
+    assert!(error.contains("did not scroll"), "{error}");
+}
+
+#[test]
 fn a_scroll_view_with_no_probed_child_and_no_offset_fails_with_the_reason() {
     let (mut driver, _) = start_scroller(Offset::Unread).expect("the scroll view opens");
     let error = driver
         .act(&scroll("box", 0.0, 40.0))
         .expect_err("nothing can show that the view moved");
     assert!(error.contains("scroll_offset"), "{error}");
+}
+
+/// Where a click on field `a` sends the focus, and what typing does.
+#[derive(Clone, Copy)]
+enum Wiring {
+    /// The click sets `a` to "clicked" and focuses `b`.
+    ClickFocusesTheOther,
+    /// The click focuses `a`; each character typed into `a` also lands in `b`.
+    TypingFillsBoth,
+}
+
+/// Two text fields whose wiring is wrong on purpose.
+struct TwoFields {
+    a: String,
+    b: String,
+    a_focus: gpui::FocusHandle,
+    b_focus: gpui::FocusHandle,
+    wiring: Wiring,
+}
+
+impl TwoFields {
+    fn new(wiring: Wiring, cx: &mut Context<Self>) -> Self {
+        Self {
+            a: String::new(),
+            b: String::new(),
+            a_focus: cx.focus_handle(),
+            b_focus: cx.focus_handle(),
+            wiring,
+        }
+    }
+}
+
+impl Render for TwoFields {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (a, b) = (self.a.clone(), self.b.clone());
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("a")
+                    .h(px(24.))
+                    .child(a.clone())
+                    .track_focus(&self.a_focus)
+                    .on_click(cx.listener(|this, _, window, cx| match this.wiring {
+                        Wiring::ClickFocusesTheOther => {
+                            this.a = "clicked".into();
+                            this.b_focus.focus(window, cx);
+                            cx.notify();
+                        }
+                        Wiring::TypingFillsBoth => this.a_focus.focus(window, cx),
+                    }))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if let Some(typed) = &event.keystroke.key_char {
+                            this.a.push_str(typed);
+                            if matches!(this.wiring, Wiring::TypingFillsBoth) {
+                                this.b.push_str(typed);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .probe("a")
+                    .role("textbox")
+                    .value(a),
+            )
+            .child(
+                div()
+                    .id("b")
+                    .h(px(24.))
+                    .child(b.clone())
+                    .track_focus(&self.b_focus)
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if let Some(typed) = &event.keystroke.key_char {
+                            this.b.push_str(typed);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .probe("b")
+                    .role("textbox")
+                    .value(b),
+            )
+    }
+}
+
+fn start_two_fields(wiring: Wiring) -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| cx.new(|cx| TwoFields::new(wiring, cx)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn type_into(selector: &str, text: &str) -> Step {
+    Step::Type {
+        selector: selector.into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn type_fails_when_the_click_moved_the_focus_to_another_field() {
+    let mut driver = start_two_fields(Wiring::ClickFocusesTheOther).expect("opens");
+    // The click itself changes `a`, so a value compared from before the click
+    // would pass although every character went to `b`.
+    let error = driver
+        .act(&type_into("a", "xy"))
+        .expect_err("the characters went to b");
+    assert!(error.contains("changed b instead"), "{error}");
+}
+
+#[test]
+fn type_fails_when_the_characters_also_change_another_field() {
+    let mut driver = start_two_fields(Wiring::TypingFillsBoth).expect("opens");
+    let error = driver.act(&type_into("a", "x")).expect_err("b changed too");
+    assert!(error.contains("changed b instead"), "{error}");
+}
+
+/// A hidden clickable element, a clickable one and a plain label.
+struct Ghost {
+    clicks: u32,
+}
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = format!("Clicks {}", self.clicks);
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("ghost")
+                    .h(px(30.))
+                    .invisible()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .child("Ghost")
+                    .probe("ghost")
+                    .role("button"),
+            )
+            .child(
+                div()
+                    .id("solid")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .child("Solid")
+                    .probe("solid")
+                    .role("button"),
+            )
+            .child(div().h(px(30.)).child("Label").probe("label"))
+            .child(div().child(clicks.clone()).probe("clicks").text(clicks))
+    }
+}
+
+fn start_ghost() -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| cx.new(|_| Ghost { clicks: 0 }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The press proves delivery to the probe. An element with `visibility: hidden`
+/// still leaves the probe's hit area, so the step cannot refuse it: this is a
+/// known gap, documented in the README. The test pins what the hit test gives.
+#[test]
+fn press_on_an_element_with_visibility_hidden_is_a_known_gap() {
+    let mut driver = start_ghost().expect("opens");
+    let outcome = driver.act(&Step::Press("ghost".into()));
+    // GPUI paints no listeners for the hidden element, so nothing is clicked.
+    assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 0"));
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+#[test]
+fn press_on_a_visible_clickable_element_still_works() {
+    let mut driver = start_ghost().expect("opens");
+    driver.act(&Step::Press("solid".into())).expect("press");
+    assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 1"));
+}
+
+#[test]
+fn press_on_a_label_is_delivered_and_changes_nothing() {
+    let mut driver = start_ghost().expect("opens");
+    driver
+        .act(&Step::Press("label".into()))
+        .expect("a press proves delivery, not an effect");
+    assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 0"));
+}
+
+/// A press that changes no state and so asks for no redraw.
+struct Quiet {
+    presses: Rc<RefCell<u32>>,
+}
+
+impl Render for Quiet {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let presses = Rc::clone(&self.presses);
+        div().size_full().child(
+            div()
+                .id("quiet")
+                .h(px(30.))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                    *presses.borrow_mut() += 1;
+                })
+                .child("Quiet")
+                .probe("quiet")
+                .role("button"),
+        )
+    }
+}
+
+#[test]
+fn press_succeeds_when_the_handler_asks_for_no_redraw() {
+    let presses = Rc::new(RefCell::new(0));
+    let shared = Rc::clone(&presses);
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| cx.new(|_| Quiet { presses: shared }),
+    )
+    .expect("opens");
+    driver.act(&Step::Press("quiet".into())).expect("press");
+    assert_eq!(*presses.borrow(), 1);
+}
+
+/// Moving the pointer over the area swaps the target for another button.
+struct Swap {
+    swapped: bool,
+    target_clicks: u32,
+    replacement_clicks: u32,
+}
+
+impl Render for Swap {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = format!(
+            "target {} replacement {}",
+            self.target_clicks, self.replacement_clicks
+        );
+        let button = if self.swapped {
+            div()
+                .id("replacement")
+                .h(px(30.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.replacement_clicks += 1;
+                    cx.notify();
+                }))
+                .child("Replacement")
+                .probe("replacement")
+                .role("button")
+        } else {
+            div()
+                .id("target")
+                .h(px(30.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.target_clicks += 1;
+                    cx.notify();
+                }))
+                .child("Target")
+                .probe("target")
+                .role("button")
+        };
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if !this.swapped {
+                    this.swapped = true;
+                    cx.notify();
+                }
+            }))
+            .child(button)
+            .child(div().child(counts.clone()).probe("counts").text(counts))
+    }
+}
+
+#[test]
+fn press_fails_when_the_pointer_move_replaces_the_target() {
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| {
+            cx.new(|_| Swap {
+                swapped: false,
+                target_clicks: 0,
+                replacement_clicks: 0,
+            })
+        },
+    )
+    .expect("opens");
+    let error = driver
+        .act(&Step::Press("target".into()))
+        .expect_err("the click would land on the replacement");
+    assert!(error.contains("no longer takes a click"), "{error}");
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 0 replacement 0"),
+        "nothing was pressed"
+    );
+}
+
+/// A textbox and a derived indicator of its length.
+struct Counted {
+    text: String,
+    focus: gpui::FocusHandle,
+}
+
+impl Render for Counted {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.text.clone();
+        let length = text.chars().count().to_string();
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("field")
+                    .h(px(24.))
+                    .child(text.clone())
+                    .track_focus(&self.focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if let Some(typed) = &event.keystroke.key_char {
+                            this.text.push_str(typed);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .probe("field")
+                    .role("textbox")
+                    .value(text),
+            )
+            .child(div().child(length.clone()).probe("length").value(length))
+    }
+}
+
+#[test]
+fn type_ignores_a_derived_value_that_changes_with_a_correct_write() {
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| {
+            cx.new(|cx| Counted {
+                text: String::new(),
+                focus: cx.focus_handle(),
+            })
+        },
+    )
+    .expect("opens");
+    driver
+        .act(&type_into("field", "fresh"))
+        .expect("the length probe is not a field");
+    assert_eq!(probe_value(&driver, "field").as_deref(), Some("fresh"));
+    assert_eq!(probe_value(&driver, "length").as_deref(), Some("5"));
+}
+
+/// The pressed table lives in a cached view, as gtop's process table does.
+struct Table {
+    clicks: u32,
+}
+
+impl Render for Table {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = format!("Row clicks {}", self.clicks);
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("row-1")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .child("Row")
+                    .probe("row-1")
+                    .role("button"),
+            )
+            .child(div().child(clicks.clone()).probe("row-clicks").text(clicks))
+    }
+}
+
+/// A parent that redraws on every pointer move around a cached child view.
+struct CachedParent {
+    table: Entity<Table>,
+    moves: u32,
+}
+
+impl Render for CachedParent {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.moves += 1;
+                cx.notify();
+            }))
+            .child(AnyView::from(self.table.clone()).cached(StyleRefinement::default().size_full()))
+    }
+}
+
+#[test]
+fn press_reaches_a_probe_inside_a_cached_view_after_the_pointer_moves() {
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| {
+            let table = cx.new(|_| Table { clicks: 0 });
+            cx.new(|_| CachedParent { table, moves: 0 })
+        },
+    )
+    .expect("opens");
+    driver
+        .act(&Step::Press("id:row-1".into()))
+        .expect("the cached view's probe is recorded again after the move");
+    assert_eq!(
+        probe_text(&driver, "row-clicks").as_deref(),
+        Some("Row clicks 1")
+    );
+}
+
+/// A parent that changes its children when the pointer moves over it.
+#[derive(Clone, Copy, PartialEq)]
+enum Hover {
+    /// A clipped probe with the target's id comes first; the target is below it.
+    ClippedTwin,
+    /// The target gets the disabled flag but keeps its click handler.
+    Disable,
+    /// A button with its own click handler appears over the target.
+    Overlay,
+}
+
+struct OnHover {
+    mode: Hover,
+    hovered: bool,
+    target: u32,
+    other: u32,
+}
+
+impl Render for OnHover {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = format!("target {} other {}", self.target, self.other);
+        let target = div()
+            .id("real")
+            .h(px(30.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.target += 1;
+                cx.notify();
+            }))
+            .child("Target")
+            .probe("target")
+            .role("button");
+        let target = if self.mode == Hover::Disable && self.hovered {
+            target.disabled()
+        } else {
+            target
+        };
+        let twin = div().h(px(0.)).overflow_hidden().child(
+            div()
+                .id("twin")
+                .h(px(30.))
+                .child("Twin")
+                .probe("target")
+                .role("button"),
+        );
+        let overlay = div()
+            .id("overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.other += 1;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if !this.hovered {
+                    this.hovered = true;
+                    cx.notify();
+                }
+            }))
+            .when(self.mode == Hover::ClippedTwin, |parent| parent.child(twin))
+            .child(target)
+            .when(self.mode == Hover::Overlay && self.hovered, |parent| {
+                parent.child(overlay)
+            })
+            .child(div().child(counts.clone()).probe("counts").text(counts))
+    }
+}
+
+fn start_on_hover(mode: Hover) -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| {
+            cx.new(|_| OnHover {
+                mode,
+                hovered: false,
+                target: 0,
+                other: 0,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn press_picks_the_visible_probe_when_a_clipped_one_has_the_same_id() {
+    let mut driver = start_on_hover(Hover::ClippedTwin).expect("opens");
+    driver
+        .act(&Step::Press("id:target".into()))
+        .expect("the clipped twin does not count after the move either");
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 1 other 0")
+    );
+}
+
+#[test]
+fn press_fails_when_the_target_is_disabled_once_the_pointer_is_over_it() {
+    let mut driver = start_on_hover(Hover::Disable).expect("opens");
+    let error = driver
+        .act(&Step::Press("target".into()))
+        .expect_err("the probe is disabled in the hover frame");
+    assert!(error.contains("disabled"), "{error}");
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 0 other 0"),
+        "nothing was pressed"
+    );
+}
+
+/// Known gap, documented in the README: GPUI gives no topmost hitbox at a
+/// point, and every probe has a hit area, so the driver cannot tell an
+/// interactive overlay that appears on hover from a passive one. The test pins
+/// what happens: the click goes to the overlay.
+#[test]
+fn press_on_a_target_an_overlay_covers_on_hover_is_a_known_gap() {
+    let mut driver = start_on_hover(Hover::Overlay).expect("opens");
+    let outcome = driver.act(&Step::Press("target".into()));
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 0 other 1"),
+        "the overlay took the click: {outcome:?}"
+    );
+}
+
+/// What hovering does to the target's window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// A second probe with the target's id appears below the target.
+    Twin,
+    /// The target's probe is renamed to `Replacement`, keeping its id and place.
+    Rename,
+}
+
+struct Moves {
+    change: Change,
+    hovered: bool,
+    clicks: u32,
+}
+
+impl Render for Moves {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = format!("Clicks {}", self.clicks);
+        let label = if self.hovered && self.change == Change::Rename {
+            "Replacement"
+        } else {
+            "Original"
+        };
+        let twin = (self.hovered && self.change == Change::Twin)
+            .then(|| div().h(px(20.)).child("Twin").probe("dup").label("Twin"));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            // Below the mouse's start at (0, 0): a target under it would count as hovered.
+            .pt(px(100.))
+            .child(
+                div()
+                    .id("target")
+                    .h(px(40.))
+                    .w(px(100.))
+                    .child(clicks.clone())
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.hovered = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .probe("dup")
+                    .label(label)
+                    .text(clicks),
+            )
+            .children(twin)
+    }
+}
+
+fn moves(change: Change) -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| {
+            cx.new(move |_| Moves {
+                change,
+                hovered: false,
+                clicks: 0,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn probe_text_by_label(driver: &GpuiDriver, label: &str) -> Option<String> {
+    driver
+        .probes()
+        .iter()
+        .find(|p| p.label.as_deref() == Some(label))
+        .and_then(|p| p.text.clone())
+}
+
+#[test]
+fn press_by_label_reaches_the_target_when_a_hover_adds_a_probe_with_its_id() {
+    let mut driver = moves(Change::Twin).expect("the window opens");
+    driver
+        .act(&Step::Press("label:Original".into()))
+        .expect("the target keeps its label, so the press reaches it");
+    assert_eq!(
+        probe_text_by_label(&driver, "Original").as_deref(),
+        Some("Clicks 1")
+    );
+}
+
+#[test]
+fn press_refuses_a_probe_that_takes_the_target_id_after_a_hover_with_another_label() {
+    let mut driver = moves(Change::Rename).expect("the window opens");
+    let error = driver
+        .act(&Step::Press("label:Original".into()))
+        .expect_err("the hover renames the probe, so the press has no target");
+    assert!(error.contains("no longer takes a click"), "{error}");
+    assert_eq!(
+        probe_text_by_label(&driver, "Replacement").as_deref(),
+        Some("Clicks 0"),
+        "nothing was clicked"
+    );
 }

@@ -12,6 +12,7 @@ pub mod fixture;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use nsh_core::{NodeId, Points, Size, ViewKind};
@@ -19,6 +20,44 @@ use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, LayoutNode, Screen};
 use rust_gui_testing_core::tree::Node;
 use rust_gui_testing_core::{Driver, Step, Tree, Viewport};
+
+/// The app the driver steers, lent for steps the driver does not offer. It
+/// derefs to the [`Headless`]; only `set_viewport` is its own, so the driver
+/// keeps the window size its tree reports in step with the app's.
+pub struct HeadlessMut<'a> {
+    app: &'a mut Headless,
+    viewport: &'a mut Viewport,
+}
+
+impl HeadlessMut<'_> {
+    /// [`Headless::set_viewport`], and the tree reports `size` from now on.
+    pub fn set_viewport(&mut self, size: Size<Points>) -> Result<(), String> {
+        self.app.set_viewport(size)?;
+        *self.viewport = viewport_of(size);
+        Ok(())
+    }
+}
+
+impl Deref for HeadlessMut<'_> {
+    type Target = Headless;
+
+    fn deref(&self) -> &Headless {
+        self.app
+    }
+}
+
+impl DerefMut for HeadlessMut<'_> {
+    fn deref_mut(&mut self) -> &mut Headless {
+        self.app
+    }
+}
+
+fn viewport_of(size: Size<Points>) -> Viewport {
+    Viewport {
+        w: f64::from(size.width.0),
+        h: f64::from(size.height.0),
+    }
+}
 
 /// An nsh app running headless.
 pub struct NshDriver {
@@ -40,16 +79,21 @@ impl NshDriver {
     pub fn from_headless(app: Headless, viewport: Size<Points>) -> Self {
         Self {
             app,
-            viewport: Viewport {
-                w: f64::from(viewport.width.0),
-                h: f64::from(viewport.height.0),
-            },
+            viewport: viewport_of(viewport),
         }
     }
 
-    /// The underlying app, for steps this driver does not offer.
-    pub fn headless(&mut self) -> &mut Headless {
-        &mut self.app
+    /// The underlying app, for steps this driver does not offer. A
+    /// `set_viewport` through it also moves the size the tree reports. The
+    /// result is a [`HeadlessMut`], so bind it with `let mut app`, and pass
+    /// `&mut *app` where a `&mut Headless` is wanted. Known gap: a resize the
+    /// app makes itself (`sizeToContent`), or a `set_viewport` that failed
+    /// after it stored the size, leaves the tree's size stale.
+    pub fn headless(&mut self) -> HeadlessMut<'_> {
+        HeadlessMut {
+            app: &mut self.app,
+            viewport: &mut self.viewport,
+        }
     }
 
     /// Fails unless exactly one view on screen matches `selector`.

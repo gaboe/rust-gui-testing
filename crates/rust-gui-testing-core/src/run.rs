@@ -28,12 +28,21 @@ pub trait Driver {
 }
 
 /// Runs every step in order, stopping at the first failure. Each step's report
-/// line goes to `<out>/report.jsonl` as the step ends, then to stdout.
+/// line goes to `<out>/report.jsonl` as the step ends, then to stdout. Stdout
+/// is locked for one line at a time, never across a step.
 ///
 /// Exit codes: 0 when every step passed, 1 when a step failed or stdout
 /// closed, 2 when the output directory or `report.jsonl` cannot be written.
 pub fn run(driver: &mut dyn Driver, script: &Script, out: &Path, pictures: Pictures) -> ExitCode {
-    run_to(driver, script, out, pictures, &mut std::io::stdout().lock())
+    // The handle, not its lock: each line locks stdout for itself, so an app
+    // handler that prints while a step runs is not held up until the script ends.
+    run_to(driver, script, out, pictures, &mut std::io::stdout())
+}
+
+/// Tells the user something on stderr. A reader that closed the pipe is no
+/// reason to panic, as `eprintln!` would: the exit code carries the news.
+pub(crate) fn complain(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 /// [`run`] with the report lines going to `stdout`.
@@ -50,14 +59,14 @@ pub fn run_to(
     stdout: &mut dyn Write,
 ) -> ExitCode {
     if let Err(error) = std::fs::create_dir_all(out) {
-        eprintln!("cannot create {}: {error}", out.display());
+        complain(&format!("cannot create {}: {error}", out.display()));
         return ExitCode::from(2);
     }
     let report_path = out.join("report.jsonl");
     let mut journal = match File::create(&report_path) {
         Ok(file) => file,
         Err(error) => {
-            eprintln!("cannot write {}: {error}", report_path.display());
+            complain(&format!("cannot write {}: {error}", report_path.display()));
             return ExitCode::from(2);
         }
     };
@@ -65,11 +74,11 @@ pub fn run_to(
         let report = run_step(driver, step, index + 1, out, pictures);
         let line = report.to_line();
         if let Err(error) = writeln!(journal, "{line}").and_then(|()| journal.flush()) {
-            eprintln!("cannot write {}: {error}", report_path.display());
+            complain(&format!("cannot write {}: {error}", report_path.display()));
             return ExitCode::from(2);
         }
         if let Err(error) = writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
-            eprintln!("cannot write the report to stdout: {error}");
+            complain(&format!("cannot write the report to stdout: {error}"));
             return ExitCode::from(1);
         }
         if !report.ok {
@@ -261,6 +270,36 @@ mod tests {
                 "report.jsonl"
             ]
         );
+    }
+
+    /// Every step asks a second thread to touch stdout and waits for it: the
+    /// way an app handler that prints, on its own thread, behaves while a step runs.
+    struct Printing;
+
+    impl Driver for Printing {
+        fn act(&mut self, _: &Step) -> Result<(), String> {
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = std::io::stdout().write_all(b"");
+                let _ = done.send(());
+            });
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| "stdout stayed locked while the step ran".to_owned())
+        }
+        fn tree(&mut self, _: &str) -> Result<Tree, String> {
+            Err("no tree".into())
+        }
+        fn png(&mut self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn stdout_is_free_for_the_app_while_a_step_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = script(r#"{"steps": [{"press": "id:a"}, {"press": "id:b"}]}"#);
+        let code = run(&mut Printing, &s, dir.path(), Pictures::Skip);
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 
     /// A stdout whose reader went away.
