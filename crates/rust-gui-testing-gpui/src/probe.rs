@@ -59,7 +59,7 @@ pub(crate) use on::{begin_frame, end_frame};
 /// The probe of an app build: the element, unchanged.
 #[cfg(not(feature = "driver"))]
 mod off {
-    use gpui::IntoElement;
+    use gpui::{IntoElement, Pixels, Point};
 
     use super::Lazy;
 
@@ -111,6 +111,13 @@ mod off {
         pub fn scroll_y(self) -> Self {
             self
         }
+
+        /// Reads the element's own scroll offset, so a `scroll` step can be
+        /// judged by it: the closure returns the offset of the element's scroll handle.
+        #[must_use]
+        pub fn scroll_offset(self, _offset: impl Fn() -> Point<Pixels> + 'static) -> Self {
+            self
+        }
     }
 
     impl<E: IntoElement> IntoElement for Probe<E> {
@@ -128,8 +135,8 @@ mod on {
 
     use gpui::{
         A11ySubtreeBuilder, App, Bounds, Element, ElementId, GlobalElementId, Hitbox,
-        HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, SharedString, Window,
-        accesskit,
+        HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, Point, SharedString,
+        Window, accesskit,
     };
 
     use super::Lazy;
@@ -164,6 +171,8 @@ mod on {
         pub scroll_x: bool,
         /// The probe declares that the element scrolls vertically.
         pub scroll_y: bool,
+        /// The element's scroll offset, when the probe reads it with `scroll_offset`.
+        pub scroll_offset: Option<Point<Pixels>>,
         /// A hit area over `bounds`, inserted after the children's: GPUI's own
         /// hit test says whether a click at a point reaches the probe or an
         /// element that blocks the mouse in front of it.
@@ -203,7 +212,6 @@ mod on {
 
     /// What a probe records. It exists only for an element built in a frame
     /// that records.
-    #[derive(Debug)]
     struct Tag {
         id: SharedString,
         text: Option<SharedString>,
@@ -213,6 +221,7 @@ mod on {
         disabled: bool,
         scroll_x: bool,
         scroll_y: bool,
+        offset: Option<Box<dyn Fn() -> Point<Pixels>>>,
     }
 
     /// An element with a probe tag. Build it with `ProbeExt::probe`.
@@ -232,6 +241,7 @@ mod on {
                 disabled: false,
                 scroll_x: false,
                 scroll_y: false,
+                offset: None,
             });
             Self { child, tag }
         }
@@ -294,6 +304,17 @@ mod on {
         pub fn scroll_y(mut self) -> Self {
             if let Some(tag) = &mut self.tag {
                 tag.scroll_y = true;
+            }
+            self
+        }
+
+        /// Reads the element's own scroll offset in each recorded frame, so a
+        /// `scroll` step can be judged by it when no probe lies inside. The
+        /// closure returns the offset of the element's scroll handle.
+        #[must_use]
+        pub fn scroll_offset(mut self, offset: impl Fn() -> Point<Pixels> + 'static) -> Self {
+            if let Some(tag) = &mut self.tag {
+                tag.offset = Some(Box::new(offset));
             }
             self
         }
@@ -382,6 +403,7 @@ mod on {
                     disabled: tag.disabled,
                     scroll_x: tag.scroll_x,
                     scroll_y: tag.scroll_y,
+                    scroll_offset: None,
                     hit: None,
                 });
                 frame.len() - 1
@@ -396,9 +418,12 @@ mod on {
             // Inserted after the children's hit areas, so a child that blocks
             // the mouse does not hide the probe from its own click.
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            // Read after the child painted its scroll position.
+            let offset = tag.offset.as_ref().map(|read| read());
             FRAME.with(|frame| {
                 if let Some(node) = frame.borrow_mut().get_mut(index) {
                     node.hit = Some(Hit(hitbox));
+                    node.scroll_offset = offset;
                 }
             });
             state

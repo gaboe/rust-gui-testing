@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AppContext, Entity, div, px, size};
+use gpui::prelude::*;
+use gpui::{AppContext, Context, Entity, IntoElement, Render, ScrollHandle, Window, div, px, size};
 use rust_gui_testing_core::{Driver, Step};
 use rust_gui_testing_gpui::fixture::Counter;
 use rust_gui_testing_gpui::{GpuiDriver, ProbeExt};
@@ -381,4 +382,74 @@ fn png_is_the_window_at_scale_two() {
         .filter(|p| p.0[2] > 200 && p.0[0] < 80 && p.0[1] < 140)
         .count();
     assert!(blue > 1000, "the blue button is painted: {blue} pixels");
+}
+
+/// Whether a scroll view's probe reads its own offset.
+#[derive(Clone, Copy)]
+enum Offset {
+    Read,
+    Unread,
+}
+
+/// A scroll view that probes no child.
+struct Scroller {
+    scroll: ScrollHandle,
+    offset: Offset,
+}
+
+impl Render for Scroller {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let view = div()
+            .id("view")
+            .h(px(60.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(div().h(px(400.)))
+            .probe("box")
+            .scroll_y();
+        let scroll = self.scroll.clone();
+        match self.offset {
+            Offset::Read => view.scroll_offset(move || scroll.offset()),
+            Offset::Unread => view,
+        }
+    }
+}
+
+fn start_scroller(offset: Offset) -> Result<(GpuiDriver, ScrollHandle), String> {
+    let scroll = ScrollHandle::new();
+    let handle = scroll.clone();
+    let driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| cx.new(move |_| Scroller { scroll, offset }),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((driver, handle))
+}
+
+#[test]
+fn a_scroll_view_with_no_probed_child_is_judged_by_its_own_offset() {
+    let (mut driver, view) = start_scroller(Offset::Read).expect("the scroll view opens");
+    driver
+        .act(&scroll("box", 0.0, 40.0))
+        .expect("the view scrolls down");
+    assert_eq!(f32::from(view.offset().y), -40.0, "the view moved up by 40");
+    driver
+        .act(&scroll("box", 0.0, -40.0))
+        .expect("scroll back to the top");
+    assert_eq!(f32::from(view.offset().y), 0.0);
+    let error = driver
+        .act(&scroll("box", 0.0, -40.0))
+        .expect_err("already at the top");
+    assert!(error.contains("did not scroll"), "{error}");
+}
+
+#[test]
+fn a_scroll_view_with_no_probed_child_and_no_offset_fails_with_the_reason() {
+    let (mut driver, _) = start_scroller(Offset::Unread).expect("the scroll view opens");
+    let error = driver
+        .act(&scroll("box", 0.0, 40.0))
+        .expect_err("nothing can show that the view moved");
+    assert!(error.contains("scroll_offset"), "{error}");
 }

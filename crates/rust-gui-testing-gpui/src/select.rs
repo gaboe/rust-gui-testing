@@ -81,6 +81,7 @@ mod tests {
             disabled: false,
             scroll_x: false,
             scroll_y: false,
+            scroll_offset: None,
             hit: None,
         }
     }

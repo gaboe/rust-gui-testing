@@ -275,8 +275,10 @@ impl GpuiDriver {
     /// so it carries the opposite sign. The probe must declare its axes
     /// (`scroll_x`, `scroll_y`): GPUI turns a wheel turn on the axis a
     /// container lacks into a turn on the axis it has, so only the probe
-    /// knows what a step must refuse. The step then checks the probes inside
-    /// the target: each axis asked for must have moved something.
+    /// knows what a step must refuse. A probe that reads its scroll offset
+    /// (`scroll_offset`) is judged by that offset. Otherwise the step judges
+    /// by the probes inside the target, so it needs one. Each axis asked for
+    /// must have moved.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "scroll distances are points; f64 to f32 keeps any distance a window can hold"
@@ -300,10 +302,14 @@ impl GpuiDriver {
             }
         }
         let id = node.id.clone();
-        let before = self.inside(aim.index);
-        if before.is_empty() {
+        let was = node.scroll_offset;
+        let before = match was {
+            Some(_) => Vec::new(),
+            None => self.inside(aim.index),
+        };
+        if was.is_none() && before.is_empty() {
             return Err(format!(
-                "nothing inside `{selector}` is probed, so a scroll could not be checked"
+                "`{selector}` has no probed child and reads no scroll offset, so a scroll could not be checked: its probe needs scroll_offset(..)"
             ));
         }
         let wheel = point(px(-dx as f32), px(-dy as f32));
@@ -324,7 +330,18 @@ impl GpuiDriver {
             .iter()
             .position(|n| n.id == id)
             .ok_or_else(|| format!("`{selector}` is gone after the scroll"))?;
-        let moved = moved(&before, &self.inside(index));
+        let moved = match was {
+            Some(start) => {
+                let now = self.nodes[index].scroll_offset.ok_or_else(|| {
+                    format!("`{selector}` lost its scroll offset after the scroll")
+                })?;
+                Moved {
+                    x: now.x != start.x,
+                    y: now.y != start.y,
+                }
+            }
+            None => moved(&before, &self.inside(index)),
+        };
         for (axis, asked, did) in [("dx", dx, moved.x), ("dy", dy, moved.y)] {
             if asked != 0.0 && !did {
                 return Err(format!(

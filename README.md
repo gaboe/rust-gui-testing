@@ -54,7 +54,10 @@ What a step requires, for both drivers:
   writes `frame` cut to the visible part. `press`, `hover`, `scroll` and `type`
   fail on a hidden node, and `wait_for` does not accept one. GPUI aims at the center
   of the visible part and asks GPUI's own hit test whether the click reaches the
-  probe; an element in front that blocks the mouse fails the step.
+  probe; an element in front that blocks the mouse fails the step. For nsh,
+  `hidden: false` means the node is in nsh's screen model, which includes content
+  the user can scroll to, not only what is on screen. For GPUI, `hidden` reflects
+  the clipped visible rect.
 - **Enabled.** `press` and `type` fail on a node marked `disabled` and send nothing.
 - **Typing.** `type` takes a textbox (GPUI: a probe with `role("textbox")` and
   `value(..)`). Each character must be handled, and the node's `value` must differ
