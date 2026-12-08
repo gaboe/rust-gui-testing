@@ -131,8 +131,14 @@ impl GpuiDriver {
 
     /// The probe `selector` names, on screen, with where to aim at it.
     fn aim(&self, selector: &str, need: Need) -> Result<Aim, String> {
-        let index = resolve(selector, &self.nodes)?;
-        let node = &self.nodes[index];
+        Self::aim_in(&self.nodes, selector, need)
+    }
+
+    /// `aim` over the probes of one frame: the same selection and the same
+    /// checks for the frame before a step and the frame after the pointer moved.
+    fn aim_in(nodes: &[ProbeNode], selector: &str, need: Need) -> Result<Aim, String> {
+        let index = resolve(selector, nodes)?;
+        let node = &nodes[index];
         if need == Need::Enabled && node.disabled {
             return Err(format!("`{selector}` is disabled"));
         }
@@ -176,31 +182,32 @@ impl GpuiDriver {
     }
 
     /// Clicks at the aim. The pointer moves there first and the window is
-    /// drawn again, as a real pointer does: a hover can change the layout. The
-    /// press is sent only when GPUI's hit test of that new frame still says a
-    /// click at the aim reaches the target probe, so a click never lands on an
-    /// element that took its place. The step proves delivery, not an effect:
-    /// a script waits for the visible result with `wait_for`.
+    /// drawn again the way every step draws it (`frame`), as a real pointer
+    /// does: a hover can change the layout. The new frame must still hold the
+    /// same probe, one that shows and is enabled, and GPUI's hit test of that
+    /// frame must say a click at the aim reaches it; only then the press goes
+    /// out. So a click never lands on an element that took its place. The step
+    /// proves delivery, not an effect: a script waits for the visible result
+    /// with `wait_for`. An interactive element that appears in front of the
+    /// target on hover goes unseen: GPUI has no topmost-hitbox query.
     fn click(&mut self, aim: &Aim, selector: &str) -> Result<(), String> {
         let at = aim.at;
         let id = self.nodes[aim.index].id.clone();
-        let sent = self.dispatch(aim, selector, |window, cx| {
+        let moved = |why: String| {
+            format!(
+                "`{selector}` no longer takes a click at {}, {} once the pointer is over it: {why}",
+                f32::from(at.x),
+                f32::from(at.y)
+            )
+        };
+        self.dispatch(aim, selector, |window, cx| {
             let _ = window.dispatch_event(hover_event(at), cx);
-            begin_frame();
-            window.draw(cx).clear(cx);
-            let settled = end_frame();
-            let reached = settled
-                .iter()
-                .find(|node| node.id == id)
-                .and_then(|node| node.hit.as_ref())
-                .is_some_and(|hit| hit.0.is_hovered_at(at, window));
-            if !reached {
-                return Err(format!(
-                    "`{selector}` no longer takes a click at {}, {} once the pointer is over it: another element replaced it or covers it",
-                    f32::from(at.x),
-                    f32::from(at.y)
-                ));
-            }
+        })?;
+        // The hover may have changed the window even when the press does not go.
+        self.frame()?;
+        let now = Self::aim_in(&self.nodes, &format!("id:{id}"), Need::Enabled).map_err(moved)?;
+        let aim = Aim { at, ..now };
+        self.dispatch(&aim, selector, |window, cx| {
             let _ = window.dispatch_event(
                 MouseDownEvent {
                     position: at,
@@ -222,11 +229,9 @@ impl GpuiDriver {
                 .to_platform_input(),
                 cx,
             );
-            Ok(())
-        });
-        // The hover may have changed the window even when the press did not go.
-        self.frame()?;
-        sent?
+        })
+        .map_err(moved)?;
+        self.frame()
     }
 
     fn hover(&mut self, selector: &str) -> Result<(), String> {

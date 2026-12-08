@@ -5,7 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AppContext, Context, Entity, IntoElement, Render, ScrollHandle, Window, div, px, size};
+use gpui::{
+    AnyView, AppContext, Context, Entity, IntoElement, Render, ScrollHandle, StyleRefinement,
+    Window, div, px, size,
+};
 use gpui_component::input::{Input, InputState};
 use rust_gui_testing_core::{Driver, Step};
 use rust_gui_testing_gpui::fixture::Counter;
@@ -889,4 +892,202 @@ fn type_ignores_a_derived_value_that_changes_with_a_correct_write() {
         .expect("the length probe is not a field");
     assert_eq!(probe_value(&driver, "field").as_deref(), Some("fresh"));
     assert_eq!(probe_value(&driver, "length").as_deref(), Some("5"));
+}
+
+/// The pressed table lives in a cached view, as gtop's process table does.
+struct Table {
+    clicks: u32,
+}
+
+impl Render for Table {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = format!("Row clicks {}", self.clicks);
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("row-1")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .child("Row")
+                    .probe("row-1")
+                    .role("button"),
+            )
+            .child(div().child(clicks.clone()).probe("row-clicks").text(clicks))
+    }
+}
+
+/// A parent that redraws on every pointer move around a cached child view.
+struct CachedParent {
+    table: Entity<Table>,
+    moves: u32,
+}
+
+impl Render for CachedParent {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.moves += 1;
+                cx.notify();
+            }))
+            .child(AnyView::from(self.table.clone()).cached(StyleRefinement::default().size_full()))
+    }
+}
+
+#[test]
+fn press_reaches_a_probe_inside_a_cached_view_after_the_pointer_moves() {
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| {
+            let table = cx.new(|_| Table { clicks: 0 });
+            cx.new(|_| CachedParent { table, moves: 0 })
+        },
+    )
+    .expect("opens");
+    driver
+        .act(&Step::Press("id:row-1".into()))
+        .expect("the cached view's probe is recorded again after the move");
+    assert_eq!(
+        probe_text(&driver, "row-clicks").as_deref(),
+        Some("Row clicks 1")
+    );
+}
+
+/// A parent that changes its children when the pointer moves over it.
+#[derive(Clone, Copy, PartialEq)]
+enum Hover {
+    /// A clipped probe with the target's id comes first; the target is below it.
+    ClippedTwin,
+    /// The target gets the disabled flag but keeps its click handler.
+    Disable,
+    /// A button with its own click handler appears over the target.
+    Overlay,
+}
+
+struct OnHover {
+    mode: Hover,
+    hovered: bool,
+    target: u32,
+    other: u32,
+}
+
+impl Render for OnHover {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = format!("target {} other {}", self.target, self.other);
+        let target = div()
+            .id("real")
+            .h(px(30.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.target += 1;
+                cx.notify();
+            }))
+            .child("Target")
+            .probe("target")
+            .role("button");
+        let target = if self.mode == Hover::Disable && self.hovered {
+            target.disabled()
+        } else {
+            target
+        };
+        let twin = div().h(px(0.)).overflow_hidden().child(
+            div()
+                .id("twin")
+                .h(px(30.))
+                .child("Twin")
+                .probe("target")
+                .role("button"),
+        );
+        let overlay = div()
+            .id("overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.other += 1;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if !this.hovered {
+                    this.hovered = true;
+                    cx.notify();
+                }
+            }))
+            .when(self.mode == Hover::ClippedTwin, |parent| parent.child(twin))
+            .child(target)
+            .when(self.mode == Hover::Overlay && self.hovered, |parent| {
+                parent.child(overlay)
+            })
+            .child(div().child(counts.clone()).probe("counts").text(counts))
+    }
+}
+
+fn start_on_hover(mode: Hover) -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| {
+            cx.new(|_| OnHover {
+                mode,
+                hovered: false,
+                target: 0,
+                other: 0,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn press_picks_the_visible_probe_when_a_clipped_one_has_the_same_id() {
+    let mut driver = start_on_hover(Hover::ClippedTwin).expect("opens");
+    driver
+        .act(&Step::Press("id:target".into()))
+        .expect("the clipped twin does not count after the move either");
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 1 other 0")
+    );
+}
+
+#[test]
+fn press_fails_when_the_target_is_disabled_once_the_pointer_is_over_it() {
+    let mut driver = start_on_hover(Hover::Disable).expect("opens");
+    let error = driver
+        .act(&Step::Press("target".into()))
+        .expect_err("the probe is disabled in the hover frame");
+    assert!(error.contains("disabled"), "{error}");
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 0 other 0"),
+        "nothing was pressed"
+    );
+}
+
+/// Known gap, documented in the README: GPUI gives no topmost hitbox at a
+/// point, and every probe has a hit area, so the driver cannot tell an
+/// interactive overlay that appears on hover from a passive one. The test pins
+/// what happens: the click goes to the overlay.
+#[test]
+fn press_on_a_target_an_overlay_covers_on_hover_is_a_known_gap() {
+    let mut driver = start_on_hover(Hover::Overlay).expect("opens");
+    let outcome = driver.act(&Step::Press("target".into()));
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 0 other 1"),
+        "the overlay took the click: {outcome:?}"
+    );
 }

@@ -59,14 +59,24 @@ What a step requires, for both drivers:
   `hidden: false` means the node is in nsh's screen model, which includes content
   the user can scroll to, not only what is on screen. For GPUI, `hidden` reflects
   the clipped visible rect.
-- **Enabled.** `press` and `type` fail on a node marked `disabled` and send nothing.
+- **Enabled.** `press` and `type` fail on a node marked `disabled` and send nothing. GPUI
+  reads the flag again after the pointer moved onto the probe: a probe that turns
+  `disabled` on hover also fails the step.
 - **Delivered, not answered.** GPUI: the pointer moves onto the probe first and the
-  window is drawn again; the press goes out only if GPUI's hit test of that new frame
-  still says a click at that point reaches the probe (the probe is gone, moved, or
-  covered after the hover fails the step). A `press` proves delivery to the target,
+  window is drawn again the way every step draws it (a forced redraw, so a cached view
+  records its probes too); the press goes out only if that new frame still has the
+  probe, chosen by the same rules as before the move (clipped twins with the same id
+  do not count), shown and enabled, and GPUI's hit test says a click at that point
+  reaches it (the probe is gone, moved, disabled, or covered after the hover fails the
+  step). A `press` proves delivery to the target,
   not an effect: it succeeds on a label nothing listens to, on a click that changes
-  nothing, and (known gap) on a `visibility: hidden` element, whose probe still has
-  a hit area. A script must `wait_for` the visible result.
+  nothing, and (known gaps) on a `visibility: hidden` element, whose probe still has
+  a hit area, and when an interactive element appears in front of the target on hover
+  and takes the click: GPUI exposes no topmost-hitbox query (`HitTest` is
+  `pub(crate)`, `Hitbox::is_hovered_at` is the only public test), and every probe has a
+  hit area, so the driver cannot tell an interactive overlay from a passive one. An
+  overlay that blocks the mouse (`occlude()`) is caught. A script must `wait_for` the
+  visible result.
 - **Typing.** `type` takes a textbox (GPUI: a probe with `role("textbox")` and
   `value(..)`). Each character must be handled, and the node's `value` must differ
   afterwards, or the step fails. GPUI also fails the step when another probe with
