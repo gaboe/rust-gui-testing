@@ -23,12 +23,20 @@ unused-allowed-license = "allow"
 # Our crates are private tools.
 private = { ignore = true }
 confidence-threshold = 0.8
+# MPL-2.0 is file-level copyleft; these crates come from gpui (font and build
+# tooling) and are used unmodified. Pinned to the versions reviewed.
+exceptions = [
+  { crate = "cbindgen@0.28.0", allow = ["MPL-2.0"] },
+  { crate = "dwrote@0.11.5", allow = ["MPL-2.0"] },
+  { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
 # gmac: ring has no post-quantum key exchange; use rustls with aws-lc-rs.
-deny = [{ crate = "ring", reason = "no post-quantum key exchange; use aws-lc-rs" }]
+# Exception: nsh-core 0.8.1 pulls rustls with ring; only rustls and rustls-webpki may wrap it.
+deny = [{ crate = "ring", wrappers = ["rustls", "rustls-webpki"], reason = "no post-quantum key exchange; use aws-lc-rs" }]
 
 [sources]
 unknown-registry = "deny"

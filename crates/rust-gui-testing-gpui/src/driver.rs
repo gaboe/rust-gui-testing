@@ -13,7 +13,7 @@ use std::time::Duration;
 use gpui::{
     AnyWindowHandle, App, AssetSource, Bounds, Entity, HeadlessAppContext, Hitbox, InputEvent,
     KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Size, Window, point, px,
+    OperatingSystem, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size, Window, point, px,
 };
 use rust_gui_testing_core::tree::Node;
 use rust_gui_testing_core::{Driver, Step, Tree, Viewport};
@@ -23,6 +23,17 @@ use crate::select::resolve;
 
 /// Clock step of `wait_for`, in milliseconds.
 const TICK_MS: u64 = 16;
+
+/// The OS a `secondary-` key resolves against: the host the driver runs on.
+const fn host_os() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    }
+}
 
 /// A GPUI window running headless.
 pub struct GpuiDriver {
@@ -315,7 +326,7 @@ impl GpuiDriver {
         let wheel = point(px(-dx as f32), px(-dy as f32));
         self.dispatch(&aim, selector, |window, cx| {
             let _ = window.dispatch_event(
-                ScrollWheelEvent {
+                ScrollEvent {
                     position: aim.at,
                     delta: ScrollDelta::Pixels(wheel),
                     ..Default::default()
@@ -465,7 +476,8 @@ impl Driver for GpuiDriver {
             Step::Hover(selector) => self.hover(selector),
             Step::Type { selector, text } => self.type_text(selector, text),
             Step::Key(keys) => {
-                let keystroke = Keystroke::parse(keys).map_err(|e| e.to_string())?;
+                let keystroke =
+                    Keystroke::parse_with_os(keys, host_os()).map_err(|e| e.to_string())?;
                 self.keys(&[keystroke])
             }
             Step::Scroll { selector, dx, dy } => self.scroll(selector, *dx, *dy),

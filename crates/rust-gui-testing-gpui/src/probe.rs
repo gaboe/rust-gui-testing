@@ -343,14 +343,6 @@ mod on {
         tag: Option<Tag>,
     }
 
-    impl<El: Element> IntoElement for ProbeElement<El> {
-        type Element = Self;
-
-        fn into_element(self) -> Self {
-            self
-        }
-    }
-
     impl<El: Element> Element for ProbeElement<El> {
         type RequestLayoutState = El::RequestLayoutState;
         type PrepaintState = El::PrepaintState;
