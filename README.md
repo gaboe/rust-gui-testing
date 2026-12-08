@@ -60,13 +60,20 @@ What a step requires, for both drivers:
   the user can scroll to, not only what is on screen. For GPUI, `hidden` reflects
   the clipped visible rect.
 - **Enabled.** `press` and `type` fail on a node marked `disabled` and send nothing.
+- **Answered.** GPUI: a `press` fails unless the app redrew while it ran, which any
+  listener on the element or around it causes. A `visibility: hidden` element, or a
+  label nothing listens to, takes the click without effect, so the step fails.
 - **Typing.** `type` takes a textbox (GPUI: a probe with `role("textbox")` and
   `value(..)`). Each character must be handled, and the node's `value` must differ
-  afterwards, or the step fails.
+  afterwards, or the step fails. GPUI also fails the step when another probe's
+  `value` changed (the click left the focus elsewhere); values are compared from
+  after the click.
 - **Scrolling.** `dy > 0` reveals content further down, `dx > 0` content further
   right, in both drivers. A non-zero distance on an axis the target cannot scroll
   fails (nsh knows its scroll views; a GPUI probe declares `scroll_x()` or
-  `scroll_y()`), and so does a scroll that moves nothing.
+  `scroll_y()`), and so does a scroll that moves nothing. GPUI judges each axis
+  asked for; when a probe reads no `scroll_offset` and none of its probed children
+  keeps its id, a step that asks for `dx` and `dy` together cannot be judged and fails.
 - **Waiting.** `wait_for` looks at once, then after each clock step, the last one
   landing on `timeout_ms`. A timeout of 0 looks once and does not move the clock.
 

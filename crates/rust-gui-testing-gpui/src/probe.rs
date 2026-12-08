@@ -114,8 +114,22 @@ mod off {
 
         /// Reads the element's own scroll offset, so a `scroll` step can be
         /// judged by it: the closure returns the offset of the element's scroll handle.
+        /// The closure is built by the caller in every build; prefer
+        /// `scroll_offset_with`, which builds nothing here.
         #[must_use]
         pub fn scroll_offset(self, _offset: impl Fn() -> Point<Pixels> + 'static) -> Self {
+            self
+        }
+
+        /// `scroll_offset`, with the reader built only when a frame records:
+        /// `make` runs then and returns the closure that reads the offset, so
+        /// the handle it clones (a `ScrollHandle`, a `ListState`) is cloned
+        /// in no other frame. This build drops `make` unevaluated.
+        #[must_use]
+        pub fn scroll_offset_with<R>(self, _make: impl FnOnce() -> R) -> Self
+        where
+            R: Fn() -> Point<Pixels> + 'static,
+        {
             self
         }
     }
@@ -311,10 +325,27 @@ mod on {
         /// Reads the element's own scroll offset in each recorded frame, so a
         /// `scroll` step can be judged by it when no probe lies inside. The
         /// closure returns the offset of the element's scroll handle.
+        /// The closure is built by the caller in every frame; prefer
+        /// `scroll_offset_with`, which builds it in recording frames only.
         #[must_use]
         pub fn scroll_offset(mut self, offset: impl Fn() -> Point<Pixels> + 'static) -> Self {
             if let Some(tag) = &mut self.tag {
                 tag.offset = Some(Box::new(offset));
+            }
+            self
+        }
+
+        /// `scroll_offset`, with the reader built only when this frame
+        /// records: `make` runs then and returns the closure that reads the
+        /// offset, so the handle it clones (a `ScrollHandle`, a `ListState`)
+        /// is cloned in no other frame.
+        #[must_use]
+        pub fn scroll_offset_with<R>(mut self, make: impl FnOnce() -> R) -> Self
+        where
+            R: Fn() -> Point<Pixels> + 'static,
+        {
+            if let Some(tag) = &mut self.tag {
+                tag.offset = Some(Box::new(make()));
             }
             self
         }
@@ -464,7 +495,7 @@ mod on {
 mod tests {
     use std::cell::Cell;
 
-    use gpui::div;
+    use gpui::{Point, div};
 
     use super::*;
 
@@ -487,6 +518,31 @@ mod tests {
             .disabled();
         assert!(!probe.is_tagged(), "no frame records here");
         assert_eq!(built.get(), 0, "no closure ran");
+    }
+
+    #[test]
+    fn an_idle_probe_does_not_build_its_scroll_offset_reader() {
+        let built = Cell::new(0_u32);
+        let probe = div().probe("list").scroll_offset_with(|| {
+            built.set(built.get() + 1);
+            || Point::default()
+        });
+        assert!(!probe.is_tagged(), "no frame records here");
+        assert_eq!(built.get(), 0, "the reader was not built");
+    }
+
+    #[test]
+    fn a_recording_probe_builds_its_scroll_offset_reader_once() {
+        let built = Cell::new(0_u32);
+        begin_frame();
+        let probe = div().probe("list").scroll_offset_with(|| {
+            built.set(built.get() + 1);
+            || Point::default()
+        });
+        let tagged = probe.is_tagged();
+        end_frame();
+        assert!(tagged);
+        assert_eq!(built.get(), 1, "the reader was built for the recording");
     }
 
     #[test]
@@ -541,5 +597,24 @@ mod app_build_tests {
 
     fn unreachable_id() -> String {
         std::process::abort()
+    }
+}
+
+#[cfg(all(test, not(feature = "driver")))]
+mod off_tests {
+    use std::cell::Cell;
+
+    use gpui::{Point, div};
+
+    use super::*;
+
+    #[test]
+    fn an_app_build_drops_the_scroll_offset_reader_unbuilt() {
+        let built = Cell::new(0_u32);
+        let _probe = div().probe("list").scroll_offset_with(|| {
+            built.set(built.get() + 1);
+            || Point::default()
+        });
+        assert_eq!(built.get(), 0, "the reader was not built");
     }
 }

@@ -5,7 +5,8 @@
 //! after its parents' clips), a press or a type needs it enabled, and GPUI's
 //! own hit test must say the click at the center of its visible part reaches
 //! it, not an element that blocks the mouse in front of it. A step that
-//! cannot meet this fails with the reason and sends nothing.
+//! cannot meet this fails with the reason and sends nothing. A press also
+//! fails when the app answers it with no redraw (no listener took the click).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,10 +175,19 @@ impl GpuiDriver {
             .map_err(|e| e.to_string())?
     }
 
-    fn click(&mut self, aim: &Aim, selector: &str) -> Result<(), String> {
+    /// Clicks at the aim. The result says whether the app answered: a window
+    /// that was redrawn while the press ran. GPUI redraws on every press that
+    /// reaches a listener (its own click and focus handling invalidate the
+    /// window), and a click that no listener sees, such as one on an element
+    /// with `visibility: hidden`, redraws nothing.
+    fn click(&mut self, aim: &Aim, selector: &str) -> Result<bool, String> {
         let at = aim.at;
-        self.dispatch(aim, selector, |window, cx| {
+        let sent = self.dispatch(aim, selector, |window, cx| {
             let _ = window.dispatch_event(hover_event(at), cx);
+            // Settles what the pointer move set off, so that only the press
+            // can count as the app's answer.
+            window.draw(cx).clear(cx);
+            begin_frame();
             let _ = window.dispatch_event(
                 MouseDownEvent {
                     position: at,
@@ -199,8 +209,13 @@ impl GpuiDriver {
                 .to_platform_input(),
                 cx,
             );
-        })?;
-        self.frame()
+        });
+        // Effects, and so the redraw a press sets off, run when the window
+        // update ends: the frames recorded since `begin_frame` are the answer.
+        let answered = !end_frame().is_empty();
+        sent?;
+        self.frame()?;
+        Ok(answered)
     }
 
     fn hover(&mut self, selector: &str) -> Result<(), String> {
@@ -239,7 +254,10 @@ impl GpuiDriver {
     }
 
     /// Types into a textbox: clicks it, sends each character and fails unless
-    /// every character was handled and the probe's value changed.
+    /// every character was handled, the probe's value changed and no other
+    /// probe's value did (the click may have left the focus elsewhere). The
+    /// values are compared from after the click, so a click that changes the
+    /// target itself does not count as typing.
     fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
         let aim = self.aim(selector, Need::Enabled)?;
         let node = &self.nodes[aim.index];
@@ -250,8 +268,9 @@ impl GpuiDriver {
             ));
         }
         let id = node.id.clone();
-        let before = node.value.clone();
+        // A textbox that already has the focus may answer a click with nothing.
         self.click(&aim, selector)?;
+        let before = self.values();
         let unhandled = self
             .cx
             .update_window(self.window, |_, window, cx| {
@@ -260,25 +279,50 @@ impl GpuiDriver {
             })
             .map_err(|e| e.to_string())?;
         self.frame()?;
+        let after = self.values();
+        let elsewhere: Vec<&str> = after
+            .iter()
+            .filter(|(other, value)| {
+                *other != id && before.iter().any(|(was, old)| was == other && old != value)
+            })
+            .map(|(other, _)| other.as_str())
+            .collect();
+        if !elsewhere.is_empty() {
+            return Err(format!(
+                "typing into `{selector}` changed {} instead: the click left the focus elsewhere",
+                elsewhere.join(", ")
+            ));
+        }
         if let Some(c) = unhandled {
             return Err(format!(
                 "nothing handled the character {c:?} typed into `{selector}`"
             ));
         }
-        let after = self
-            .nodes
-            .iter()
-            .find(|n| n.id == id)
-            .ok_or_else(|| format!("`{selector}` is gone after typing"))?
-            .value
-            .clone();
-        if after == before {
+        let value_of = |values: &[(String, Option<String>)]| {
+            values
+                .iter()
+                .find(|(other, _)| *other == id)
+                .map(|(_, value)| value.clone())
+        };
+        let Some(now) = value_of(&after) else {
+            return Err(format!("`{selector}` is gone after typing"));
+        };
+        if value_of(&before) == Some(now.clone()) {
             return Err(format!(
                 "typing into `{selector}` left its value at {:?}",
-                after.as_deref().unwrap_or("")
+                now.as_deref().unwrap_or("")
             ));
         }
         Ok(())
+    }
+
+    /// The id and value of every probe that has a value.
+    fn values(&self) -> Vec<(String, Option<String>)> {
+        self.nodes
+            .iter()
+            .filter(|node| node.value.is_some())
+            .map(|node| (node.id.clone(), node.value.clone()))
+            .collect()
     }
 
     /// Scrolls the probe's content: `dy > 0` reveals what lies further down,
@@ -351,7 +395,11 @@ impl GpuiDriver {
                     y: now.y != start.y,
                 }
             }
-            None => moved(&before, &self.inside(index)),
+            None => moved(&before, &self.inside(index), (dx != 0.0, dy != 0.0)).ok_or_else(|| {
+                format!(
+                    "`{selector}` replaced all its probed children, so the step cannot tell which of dx and dy moved: scroll one axis per step, or read the offset with scroll_offset(..)"
+                )
+            })?,
         };
         for (axis, asked, did) in [("dx", dx, moved.x), ("dy", dy, moved.y)] {
             if asked != 0.0 && !did {
@@ -420,8 +468,13 @@ struct Moved {
 }
 
 /// Compares the probes inside a target before and after a scroll. When none
-/// of them survived, the content was replaced: that counts as a move.
-fn moved(before: &[(String, Point<Pixels>)], after: &[(String, Point<Pixels>)]) -> Moved {
+/// of them survived, the content was replaced: that is a move on the one axis
+/// the step asked for, and unjudgeable when it asked for both (`None`).
+fn moved(
+    before: &[(String, Point<Pixels>)],
+    after: &[(String, Point<Pixels>)],
+    asked: (bool, bool),
+) -> Option<Moved> {
     let mut moved = Moved { x: false, y: false };
     let mut kept = 0;
     for (id, was) in before {
@@ -432,9 +485,15 @@ fn moved(before: &[(String, Point<Pixels>)], after: &[(String, Point<Pixels>)]) 
         }
     }
     if kept == 0 {
-        moved = Moved { x: true, y: true };
+        if asked.0 && asked.1 {
+            return None;
+        }
+        moved = Moved {
+            x: asked.0,
+            y: asked.1,
+        };
     }
-    moved
+    Some(moved)
 }
 
 fn hover_event(at: Point<Pixels>) -> gpui::PlatformInput {
@@ -471,7 +530,13 @@ impl Driver for GpuiDriver {
         match step {
             Step::Press(selector) => {
                 let aim = self.aim(selector, Need::Enabled)?;
-                self.click(&aim, selector)
+                if self.click(&aim, selector)? {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "pressing `{selector}` changed nothing: no listener of it or around it reacted (an element with `visibility: hidden` takes no click)"
+                    ))
+                }
             }
             Step::Hover(selector) => self.hover(selector),
             Step::Type { selector, text } => self.type_text(selector, text),
@@ -570,4 +635,38 @@ fn headless_context(assets: Arc<dyn AssetSource>) -> anyhow::Result<HeadlessAppC
 #[cfg(not(target_os = "macos"))]
 fn headless_context(_assets: Arc<dyn AssetSource>) -> anyhow::Result<HeadlessAppContext> {
     Err(anyhow::anyhow!("the GPUI driver runs on macOS only"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(id: &str, x: f32, y: f32) -> (String, Point<Pixels>) {
+        (id.to_owned(), point(px(x), px(y)))
+    }
+
+    #[test]
+    fn replaced_content_counts_for_the_one_axis_asked() {
+        let before = [at("a", 0.0, 0.0)];
+        let after = [at("b", 0.0, 0.0)];
+        let y = moved(&before, &after, (false, true)).expect("one axis is judgeable");
+        assert!(!y.x && y.y, "only dy was asked");
+        let x = moved(&before, &after, (true, false)).expect("one axis is judgeable");
+        assert!(x.x && !x.y, "only dx was asked");
+    }
+
+    #[test]
+    fn replaced_content_cannot_say_which_of_two_axes_moved() {
+        let before = [at("a", 0.0, 0.0)];
+        let after = [at("b", 0.0, 0.0)];
+        assert!(moved(&before, &after, (true, true)).is_none());
+    }
+
+    #[test]
+    fn kept_probes_are_judged_by_axis() {
+        let before = [at("a", 0.0, 0.0), at("b", 0.0, 20.0)];
+        let after = [at("a", 0.0, -40.0), at("b", 0.0, -20.0)];
+        let both = moved(&before, &after, (true, true)).expect("probes survived");
+        assert!(!both.x && both.y, "only y moved");
+    }
 }

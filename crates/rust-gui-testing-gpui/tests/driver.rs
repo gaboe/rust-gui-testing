@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{AppContext, Context, Entity, IntoElement, Render, ScrollHandle, Window, div, px, size};
-use gpui_component::Sizable;
 use gpui_component::input::{Input, InputState};
 use rust_gui_testing_core::{Driver, Step};
 use rust_gui_testing_gpui::fixture::Counter;
@@ -440,6 +439,7 @@ fn png_is_the_window_at_scale_two() {
 #[derive(Clone, Copy)]
 enum Offset {
     Read,
+    ReadLazily,
     Unread,
 }
 
@@ -459,9 +459,15 @@ impl Render for Scroller {
             .child(div().h(px(400.)))
             .probe("box")
             .scroll_y();
-        let scroll = self.scroll.clone();
         match self.offset {
-            Offset::Read => view.scroll_offset(move || scroll.offset()),
+            Offset::Read => {
+                let scroll = self.scroll.clone();
+                view.scroll_offset(move || scroll.offset())
+            }
+            Offset::ReadLazily => view.scroll_offset_with(|| {
+                let scroll = self.scroll.clone();
+                move || scroll.offset()
+            }),
             Offset::Unread => view,
         }
     }
@@ -498,10 +504,220 @@ fn a_scroll_view_with_no_probed_child_is_judged_by_its_own_offset() {
 }
 
 #[test]
+fn a_scroll_view_with_a_lazy_offset_reader_is_judged_by_its_offset() {
+    let (mut driver, view) = start_scroller(Offset::ReadLazily).expect("the scroll view opens");
+    driver
+        .act(&scroll("box", 0.0, 40.0))
+        .expect("the view scrolls down");
+    assert_eq!(f32::from(view.offset().y), -40.0, "the view moved up by 40");
+    driver
+        .act(&scroll("box", 0.0, -40.0))
+        .expect("scroll back to the top");
+    let error = driver
+        .act(&scroll("box", 0.0, -40.0))
+        .expect_err("already at the top");
+    assert!(error.contains("did not scroll"), "{error}");
+}
+
+#[test]
 fn a_scroll_view_with_no_probed_child_and_no_offset_fails_with_the_reason() {
     let (mut driver, _) = start_scroller(Offset::Unread).expect("the scroll view opens");
     let error = driver
         .act(&scroll("box", 0.0, 40.0))
         .expect_err("nothing can show that the view moved");
     assert!(error.contains("scroll_offset"), "{error}");
+}
+
+/// Where a click on field `a` sends the focus, and what typing does.
+#[derive(Clone, Copy)]
+enum Wiring {
+    /// The click sets `a` to "clicked" and focuses `b`.
+    ClickFocusesTheOther,
+    /// The click focuses `a`; each character typed into `a` also lands in `b`.
+    TypingFillsBoth,
+}
+
+/// Two text fields whose wiring is wrong on purpose.
+struct TwoFields {
+    a: String,
+    b: String,
+    a_focus: gpui::FocusHandle,
+    b_focus: gpui::FocusHandle,
+    wiring: Wiring,
+}
+
+impl TwoFields {
+    fn new(wiring: Wiring, cx: &mut Context<Self>) -> Self {
+        Self {
+            a: String::new(),
+            b: String::new(),
+            a_focus: cx.focus_handle(),
+            b_focus: cx.focus_handle(),
+            wiring,
+        }
+    }
+}
+
+impl Render for TwoFields {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (a, b) = (self.a.clone(), self.b.clone());
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("a")
+                    .h(px(24.))
+                    .child(a.clone())
+                    .track_focus(&self.a_focus)
+                    .on_click(cx.listener(|this, _, window, cx| match this.wiring {
+                        Wiring::ClickFocusesTheOther => {
+                            this.a = "clicked".into();
+                            this.b_focus.focus(window, cx);
+                            cx.notify();
+                        }
+                        Wiring::TypingFillsBoth => this.a_focus.focus(window, cx),
+                    }))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if let Some(typed) = &event.keystroke.key_char {
+                            this.a.push_str(typed);
+                            if matches!(this.wiring, Wiring::TypingFillsBoth) {
+                                this.b.push_str(typed);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .probe("a")
+                    .role("textbox")
+                    .value(a),
+            )
+            .child(
+                div()
+                    .id("b")
+                    .h(px(24.))
+                    .child(b.clone())
+                    .track_focus(&self.b_focus)
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if let Some(typed) = &event.keystroke.key_char {
+                            this.b.push_str(typed);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .probe("b")
+                    .role("textbox")
+                    .value(b),
+            )
+    }
+}
+
+fn start_two_fields(wiring: Wiring) -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| cx.new(|cx| TwoFields::new(wiring, cx)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn type_into(selector: &str, text: &str) -> Step {
+    Step::Type {
+        selector: selector.into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn type_fails_when_the_click_moved_the_focus_to_another_field() {
+    let mut driver = start_two_fields(Wiring::ClickFocusesTheOther).expect("opens");
+    // The click itself changes `a`, so a value compared from before the click
+    // would pass although every character went to `b`.
+    let error = driver
+        .act(&type_into("a", "xy"))
+        .expect_err("the characters went to b");
+    assert!(error.contains("changed b instead"), "{error}");
+}
+
+#[test]
+fn type_fails_when_the_characters_also_change_another_field() {
+    let mut driver = start_two_fields(Wiring::TypingFillsBoth).expect("opens");
+    let error = driver.act(&type_into("a", "x")).expect_err("b changed too");
+    assert!(error.contains("changed b instead"), "{error}");
+}
+
+/// A hidden clickable element, a clickable one and a plain label.
+struct Ghost {
+    clicks: u32,
+}
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = format!("Clicks {}", self.clicks);
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("ghost")
+                    .h(px(30.))
+                    .invisible()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .child("Ghost")
+                    .probe("ghost")
+                    .role("button"),
+            )
+            .child(
+                div()
+                    .id("solid")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clicks += 1;
+                        cx.notify();
+                    }))
+                    .child("Solid")
+                    .probe("solid")
+                    .role("button"),
+            )
+            .child(div().h(px(30.)).child("Label").probe("label"))
+            .child(div().child(clicks.clone()).probe("clicks").text(clicks))
+    }
+}
+
+fn start_ghost() -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| cx.new(|_| Ghost { clicks: 0 }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn press_on_an_element_with_visibility_hidden_fails_and_clicks_nothing() {
+    let mut driver = start_ghost().expect("opens");
+    let error = driver
+        .act(&Step::Press("ghost".into()))
+        .expect_err("a hidden element takes no click");
+    assert!(error.contains("changed nothing"), "{error}");
+    assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 0"));
+}
+
+#[test]
+fn press_on_a_visible_clickable_element_still_works() {
+    let mut driver = start_ghost().expect("opens");
+    driver.act(&Step::Press("solid".into())).expect("press");
+    assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 1"));
+}
+
+#[test]
+fn press_on_a_label_nothing_listens_to_fails() {
+    let mut driver = start_ghost().expect("opens");
+    let error = driver
+        .act(&Step::Press("label".into()))
+        .expect_err("a label answers no click");
+    assert!(error.contains("changed nothing"), "{error}");
 }
