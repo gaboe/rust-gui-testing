@@ -1,0 +1,43 @@
+[package]
+name = "rust-gui-testing-gpui"
+description = "Headless driver for GPUI apps: tags elements with probes, dumps the tree, drives the app, writes PNG"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# The probe (`ProbeExt`) needs only gpui, so an app can depend on this crate
+# without the test platform. The `driver` feature adds the headless window,
+# the input driver and PNG; it is on by default and off for app builds.
+[features]
+default = ["driver"]
+driver = [
+    "gpui/test-support",
+    "dep:rust-gui-testing-core",
+    "dep:gpui-platform",
+    "dep:gpui-apple",
+    "dep:anyhow",
+    "dep:image",
+]
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.9" }
+rust-gui-testing-core = { path = "../rust-gui-testing-core", optional = true }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["test-support", "font-kit", "runtime_shaders"], optional = true }
+anyhow = { version = "1", optional = true }
+image = { version = "=0.25.10", default-features = false, features = ["png"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-apple = { package = "gpui-pre-apple", version = "=0.3.9", features = ["font-kit", "test-support"], optional = true }
+
+[[example]]
+name = "counter"
+required-features = ["driver"]
+
+[[test]]
+name = "driver"
+required-features = ["driver"]
+
+[lints]
+workspace = true

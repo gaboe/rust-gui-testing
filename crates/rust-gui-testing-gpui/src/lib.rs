@@ -1,0 +1,18 @@
+//! Headless driver for GPUI apps. The app runs on GPUI's test platform with
+//! no window. Each element an agent must find carries a probe tag, and the
+//! probes give the element tree. Input goes to the window as platform events.
+//! PNG comes from the headless Metal renderer, so it needs macOS.
+//!
+//! The probe and the fixture need only `gpui`. The driver needs the `driver`
+//! feature, which app builds leave out.
+
+pub mod fixture;
+mod probe;
+mod select;
+
+#[cfg(feature = "driver")]
+mod driver;
+
+#[cfg(feature = "driver")]
+pub use driver::GpuiDriver;
+pub use probe::{Probe, ProbeExt, ProbeNode};

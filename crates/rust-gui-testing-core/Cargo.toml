@@ -1,0 +1,18 @@
+[package]
+name = "rust-gui-testing-core"
+description = "Script, element tree and report format for headless checks of nsh and GPUI apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+{
+  "size": [390, 844],
+  "steps": [
+    { "press": "id:inc" },
+    { "wait_for": "text:Count: 1" },
+    { "type": ["id:name", "Ada"] },
+    { "wait_for": "text:Hello, Ada" },
+    { "tree": "after-add" },
+    { "png": "after-add" }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "size": [300, 200],
+  "steps": [
+    { "press": "inc" },
+    { "wait_for": "Clicks 1" },
+    { "key": "cmd-f" },
+    { "wait_for": "text:Keys 1" },
+    { "scroll": ["list", 0, -40] },
+    { "tree": "after-steps" },
+    { "png": "after-steps" }
+  ]
+}
