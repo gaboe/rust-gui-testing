@@ -80,8 +80,9 @@ pub struct Node {
     /// the area its parents show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[f64; 4]>,
-    /// Nothing of the node is on screen: an ancestor clips all of it, it is
-    /// invisible, or the backend's selectors do not see it. Steps refuse it.
+    /// The backend's selectors cannot reach the node: an ancestor clips all of
+    /// it, it is invisible, or the backend's selectors do not see it. Steps
+    /// refuse it.
     /// For nsh, `false` means the node is in its screen model, which includes
     /// content the user can scroll to, so it may lie outside the visible part
     /// of a scroll view. For GPUI this is the clipped visible rect.

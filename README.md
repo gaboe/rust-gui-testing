@@ -45,11 +45,12 @@ never share a file. Both draw a fresh frame first.
 The tree format is `rust-gui-testing/tree@1`: the window's `viewport` and the nodes.
 Selectors follow each backend: nsh takes its own selector syntax; GPUI takes `id:`,
 `text:`, `label:` or a bare string (id, then label, then text). A step acts on one
-element: zero or several matches on screen fail the step, `wait_for` included.
+element: zero or several matches among the nodes that are not hidden fail the
+step, `wait_for` included.
 
 What a step requires, for both drivers:
 
-- **On screen.** A node carries `hidden: true` when nothing of it shows: a clip
+- **Not hidden.** A node carries `hidden: true` when nothing of it shows: a clip
   cuts all of it, it is invisible, or (nsh) the screen model does not show it. GPUI
   writes `frame` cut to the visible part. `press`, `hover`, `scroll` and `type`
   fail on a hidden node, and `wait_for` does not accept one. GPUI aims at the center
