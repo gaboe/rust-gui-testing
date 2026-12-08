@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{AppContext, Context, Entity, IntoElement, Render, ScrollHandle, Window, div, px, size};
+use gpui_component::Sizable;
+use gpui_component::input::{Input, InputState};
 use rust_gui_testing_core::{Driver, Step};
 use rust_gui_testing_gpui::fixture::Counter;
 use rust_gui_testing_gpui::{GpuiDriver, ProbeExt};
@@ -256,6 +258,56 @@ fn type_fails_when_the_value_does_not_change() {
         })
         .expect_err("no characters, no change");
     assert!(error.contains("value"), "{error}");
+}
+
+/// A real gpui-component text input, probed as the textbox `name`.
+struct InputFixture {
+    input: Entity<InputState>,
+}
+
+impl InputFixture {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        Self { input }
+    }
+}
+
+impl Render for InputFixture {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let value = self.input.read(cx).value().to_string();
+        div().size_full().p(px(10.)).child(
+            div()
+                .w(px(200.))
+                .h(px(32.))
+                .child(Input::new(&self.input))
+                .probe("name")
+                .role("textbox")
+                .value(value),
+        )
+    }
+}
+
+fn start_input() -> Result<GpuiDriver, String> {
+    GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        gpui_component::init,
+        |window, cx| cx.new(|cx| InputFixture::new(window, cx)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn type_writes_into_a_gpui_component_input() {
+    let mut driver = start_input().expect("the input window opens");
+    driver
+        .act(&Step::Type {
+            selector: "name".into(),
+            text: "Ada".into(),
+        })
+        .expect("type");
+    assert_eq!(probe_value(&driver, "name").as_deref(), Some("Ada"));
 }
 
 #[test]
