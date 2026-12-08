@@ -696,14 +696,16 @@ fn start_ghost() -> Result<GpuiDriver, String> {
     .map_err(|e| e.to_string())
 }
 
+/// The press proves delivery to the probe. An element with `visibility: hidden`
+/// still leaves the probe's hit area, so the step cannot refuse it: this is a
+/// known gap, documented in the README. The test pins what the hit test gives.
 #[test]
-fn press_on_an_element_with_visibility_hidden_fails_and_clicks_nothing() {
+fn press_on_an_element_with_visibility_hidden_is_a_known_gap() {
     let mut driver = start_ghost().expect("opens");
-    let error = driver
-        .act(&Step::Press("ghost".into()))
-        .expect_err("a hidden element takes no click");
-    assert!(error.contains("changed nothing"), "{error}");
+    let outcome = driver.act(&Step::Press("ghost".into()));
+    // GPUI paints no listeners for the hidden element, so nothing is clicked.
     assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 0"));
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
@@ -714,10 +716,177 @@ fn press_on_a_visible_clickable_element_still_works() {
 }
 
 #[test]
-fn press_on_a_label_nothing_listens_to_fails() {
+fn press_on_a_label_is_delivered_and_changes_nothing() {
     let mut driver = start_ghost().expect("opens");
-    let error = driver
+    driver
         .act(&Step::Press("label".into()))
-        .expect_err("a label answers no click");
-    assert!(error.contains("changed nothing"), "{error}");
+        .expect("a press proves delivery, not an effect");
+    assert_eq!(probe_text(&driver, "clicks").as_deref(), Some("Clicks 0"));
+}
+
+/// A press that changes no state and so asks for no redraw.
+struct Quiet {
+    presses: Rc<RefCell<u32>>,
+}
+
+impl Render for Quiet {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let presses = Rc::clone(&self.presses);
+        div().size_full().child(
+            div()
+                .id("quiet")
+                .h(px(30.))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                    *presses.borrow_mut() += 1;
+                })
+                .child("Quiet")
+                .probe("quiet")
+                .role("button"),
+        )
+    }
+}
+
+#[test]
+fn press_succeeds_when_the_handler_asks_for_no_redraw() {
+    let presses = Rc::new(RefCell::new(0));
+    let shared = Rc::clone(&presses);
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        move |_, cx| cx.new(|_| Quiet { presses: shared }),
+    )
+    .expect("opens");
+    driver.act(&Step::Press("quiet".into())).expect("press");
+    assert_eq!(*presses.borrow(), 1);
+}
+
+/// Moving the pointer over the area swaps the target for another button.
+struct Swap {
+    swapped: bool,
+    target_clicks: u32,
+    replacement_clicks: u32,
+}
+
+impl Render for Swap {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = format!(
+            "target {} replacement {}",
+            self.target_clicks, self.replacement_clicks
+        );
+        let button = if self.swapped {
+            div()
+                .id("replacement")
+                .h(px(30.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.replacement_clicks += 1;
+                    cx.notify();
+                }))
+                .child("Replacement")
+                .probe("replacement")
+                .role("button")
+        } else {
+            div()
+                .id("target")
+                .h(px(30.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.target_clicks += 1;
+                    cx.notify();
+                }))
+                .child("Target")
+                .probe("target")
+                .role("button")
+        };
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if !this.swapped {
+                    this.swapped = true;
+                    cx.notify();
+                }
+            }))
+            .child(button)
+            .child(div().child(counts.clone()).probe("counts").text(counts))
+    }
+}
+
+#[test]
+fn press_fails_when_the_pointer_move_replaces_the_target() {
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| {
+            cx.new(|_| Swap {
+                swapped: false,
+                target_clicks: 0,
+                replacement_clicks: 0,
+            })
+        },
+    )
+    .expect("opens");
+    let error = driver
+        .act(&Step::Press("target".into()))
+        .expect_err("the click would land on the replacement");
+    assert!(error.contains("no longer takes a click"), "{error}");
+    assert_eq!(
+        probe_text(&driver, "counts").as_deref(),
+        Some("target 0 replacement 0"),
+        "nothing was pressed"
+    );
+}
+
+/// A textbox and a derived indicator of its length.
+struct Counted {
+    text: String,
+    focus: gpui::FocusHandle,
+}
+
+impl Render for Counted {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.text.clone();
+        let length = text.chars().count().to_string();
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("field")
+                    .h(px(24.))
+                    .child(text.clone())
+                    .track_focus(&self.focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if let Some(typed) = &event.keystroke.key_char {
+                            this.text.push_str(typed);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .probe("field")
+                    .role("textbox")
+                    .value(text),
+            )
+            .child(div().child(length.clone()).probe("length").value(length))
+    }
+}
+
+#[test]
+fn type_ignores_a_derived_value_that_changes_with_a_correct_write() {
+    let mut driver = GpuiDriver::open(
+        size(px(300.), px(300.)),
+        Arc::new(()),
+        |_| {},
+        |_, cx| {
+            cx.new(|cx| Counted {
+                text: String::new(),
+                focus: cx.focus_handle(),
+            })
+        },
+    )
+    .expect("opens");
+    driver
+        .act(&type_into("field", "fresh"))
+        .expect("the length probe is not a field");
+    assert_eq!(probe_value(&driver, "field").as_deref(), Some("fresh"));
+    assert_eq!(probe_value(&driver, "length").as_deref(), Some("5"));
 }

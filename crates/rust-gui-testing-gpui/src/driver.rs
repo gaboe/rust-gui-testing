@@ -5,8 +5,8 @@
 //! after its parents' clips), a press or a type needs it enabled, and GPUI's
 //! own hit test must say the click at the center of its visible part reaches
 //! it, not an element that blocks the mouse in front of it. A step that
-//! cannot meet this fails with the reason and sends nothing. A press also
-//! fails when the app answers it with no redraw (no listener took the click).
+//! cannot meet this fails with the reason and sends nothing. A press proves
+//! delivery to the probe, not an effect: a script waits for the result.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,19 +175,32 @@ impl GpuiDriver {
             .map_err(|e| e.to_string())?
     }
 
-    /// Clicks at the aim. The result says whether the app answered: a window
-    /// that was redrawn while the press ran. GPUI redraws on every press that
-    /// reaches a listener (its own click and focus handling invalidate the
-    /// window), and a click that no listener sees, such as one on an element
-    /// with `visibility: hidden`, redraws nothing.
-    fn click(&mut self, aim: &Aim, selector: &str) -> Result<bool, String> {
+    /// Clicks at the aim. The pointer moves there first and the window is
+    /// drawn again, as a real pointer does: a hover can change the layout. The
+    /// press is sent only when GPUI's hit test of that new frame still says a
+    /// click at the aim reaches the target probe, so a click never lands on an
+    /// element that took its place. The step proves delivery, not an effect:
+    /// a script waits for the visible result with `wait_for`.
+    fn click(&mut self, aim: &Aim, selector: &str) -> Result<(), String> {
         let at = aim.at;
+        let id = self.nodes[aim.index].id.clone();
         let sent = self.dispatch(aim, selector, |window, cx| {
             let _ = window.dispatch_event(hover_event(at), cx);
-            // Settles what the pointer move set off, so that only the press
-            // can count as the app's answer.
-            window.draw(cx).clear(cx);
             begin_frame();
+            window.draw(cx).clear(cx);
+            let settled = end_frame();
+            let reached = settled
+                .iter()
+                .find(|node| node.id == id)
+                .and_then(|node| node.hit.as_ref())
+                .is_some_and(|hit| hit.0.is_hovered_at(at, window));
+            if !reached {
+                return Err(format!(
+                    "`{selector}` no longer takes a click at {}, {} once the pointer is over it: another element replaced it or covers it",
+                    f32::from(at.x),
+                    f32::from(at.y)
+                ));
+            }
             let _ = window.dispatch_event(
                 MouseDownEvent {
                     position: at,
@@ -209,13 +222,11 @@ impl GpuiDriver {
                 .to_platform_input(),
                 cx,
             );
+            Ok(())
         });
-        // Effects, and so the redraw a press sets off, run when the window
-        // update ends: the frames recorded since `begin_frame` are the answer.
-        let answered = !end_frame().is_empty();
-        sent?;
+        // The hover may have changed the window even when the press did not go.
         self.frame()?;
-        Ok(answered)
+        sent?
     }
 
     fn hover(&mut self, selector: &str) -> Result<(), String> {
@@ -255,9 +266,11 @@ impl GpuiDriver {
 
     /// Types into a textbox: clicks it, sends each character and fails unless
     /// every character was handled, the probe's value changed and no other
-    /// probe's value did (the click may have left the focus elsewhere). The
-    /// values are compared from after the click, so a click that changes the
-    /// target itself does not count as typing.
+    /// textbox probe's value did (the click may have left the focus elsewhere).
+    /// The values are compared from after the click, so a click that changes
+    /// the target itself does not count as typing. Only probes with role
+    /// `textbox` are fields: a derived value (a counter, a preview) may change
+    /// with a correct write. A write to a field with no probe goes unseen.
     fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
         let aim = self.aim(selector, Need::Enabled)?;
         let node = &self.nodes[aim.index];
@@ -316,11 +329,11 @@ impl GpuiDriver {
         Ok(())
     }
 
-    /// The id and value of every probe that has a value.
+    /// The id and value of every textbox probe that has a value.
     fn values(&self) -> Vec<(String, Option<String>)> {
         self.nodes
             .iter()
-            .filter(|node| node.value.is_some())
+            .filter(|node| node.role.as_deref() == Some("textbox") && node.value.is_some())
             .map(|node| (node.id.clone(), node.value.clone()))
             .collect()
     }
@@ -530,13 +543,7 @@ impl Driver for GpuiDriver {
         match step {
             Step::Press(selector) => {
                 let aim = self.aim(selector, Need::Enabled)?;
-                if self.click(&aim, selector)? {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "pressing `{selector}` changed nothing: no listener of it or around it reacted (an element with `visibility: hidden` takes no click)"
-                    ))
-                }
+                self.click(&aim, selector)
             }
             Step::Hover(selector) => self.hover(selector),
             Step::Type { selector, text } => self.type_text(selector, text),

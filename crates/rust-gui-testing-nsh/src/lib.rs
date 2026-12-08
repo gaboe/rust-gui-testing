@@ -84,7 +84,11 @@ impl NshDriver {
     }
 
     /// The underlying app, for steps this driver does not offer. A
-    /// `set_viewport` through it also moves the size the tree reports.
+    /// `set_viewport` through it also moves the size the tree reports. The
+    /// result is a [`HeadlessMut`], so bind it with `let mut app`, and pass
+    /// `&mut *app` where a `&mut Headless` is wanted. Known gap: a resize the
+    /// app makes itself (`sizeToContent`), or a `set_viewport` that failed
+    /// after it stored the size, leaves the tree's size stale.
     pub fn headless(&mut self) -> HeadlessMut<'_> {
         HeadlessMut {
             app: &mut self.app,

@@ -30,4 +30,4 @@ Done when the script exits 0, the tree shows the expected state of the changed e
 - **One match:** every action and `wait_for` needs exactly one non-hidden match. Narrow the selector (`id:` first) instead of relying on order.
 - **type** works only on a textbox probe whose value changes; typing into a button fails on purpose.
 - **Scroll sign:** `dy > 0` reveals content further down in both backends.
-- **press (GPUI)** fails when the app does not redraw: a `visibility: hidden` element or a label with no listener reports "changed nothing". `type` fails when another probe's value changes.
+- **press (GPUI)** proves delivery to the target, not an effect: it moves the pointer, redraws, checks that a click at the point still reaches the probe, then clicks. Always `wait_for` the visible result. A `visibility: hidden` element still passes (known gap). `type` fails when another `textbox` probe's value changes; a write to a field with no probe goes unseen (known gap).

@@ -60,20 +60,29 @@ What a step requires, for both drivers:
   the user can scroll to, not only what is on screen. For GPUI, `hidden` reflects
   the clipped visible rect.
 - **Enabled.** `press` and `type` fail on a node marked `disabled` and send nothing.
-- **Answered.** GPUI: a `press` fails unless the app redrew while it ran, which any
-  listener on the element or around it causes. A `visibility: hidden` element, or a
-  label nothing listens to, takes the click without effect, so the step fails.
+- **Delivered, not answered.** GPUI: the pointer moves onto the probe first and the
+  window is drawn again; the press goes out only if GPUI's hit test of that new frame
+  still says a click at that point reaches the probe (the probe is gone, moved, or
+  covered after the hover fails the step). A `press` proves delivery to the target,
+  not an effect: it succeeds on a label nothing listens to, on a click that changes
+  nothing, and (known gap) on a `visibility: hidden` element, whose probe still has
+  a hit area. A script must `wait_for` the visible result.
 - **Typing.** `type` takes a textbox (GPUI: a probe with `role("textbox")` and
   `value(..)`). Each character must be handled, and the node's `value` must differ
-  afterwards, or the step fails. GPUI also fails the step when another probe's
-  `value` changed (the click left the focus elsewhere); values are compared from
-  after the click.
+  afterwards, or the step fails. GPUI also fails the step when another probe with
+  `role("textbox")` changed its `value` (the click left the focus elsewhere); values
+  are compared from after the click. Probes of other roles (a length counter, a
+  preview) may change with a correct write. Known gap: a write to a field with no
+  probe goes unseen.
 - **Scrolling.** `dy > 0` reveals content further down, `dx > 0` content further
   right, in both drivers. A non-zero distance on an axis the target cannot scroll
   fails (nsh knows its scroll views; a GPUI probe declares `scroll_x()` or
   `scroll_y()`), and so does a scroll that moves nothing. GPUI judges each axis
   asked for; when a probe reads no `scroll_offset` and none of its probed children
   keeps its id, a step that asks for `dx` and `dy` together cannot be judged and fails.
+  When it asks for one axis and every probed child was replaced, the step counts the
+  replacement as a move on that axis, even if the content changed for another reason;
+  read the offset with `scroll_offset_with` to judge it exactly.
 - **Waiting.** `wait_for` looks at once, then after each clock step, the last one
   landing on `timeout_ms`. A timeout of 0 looks once and does not move the clock.
 
