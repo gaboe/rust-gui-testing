@@ -9,9 +9,9 @@ publish = false
 
 [dependencies]
 rust-gui-testing-core = { path = "../rust-gui-testing-core" }
-nsh-core = "=0.8.1"
-nsh-engine = { version = "=0.8.1", default-features = false }
-nsh-testing = { version = "=0.8.1", default-features = false }
+nsh-core = "=0.9.0"
+nsh-engine = { version = "=0.9.0", default-features = false }
+nsh-testing = { version = "=0.9.0", default-features = false }
 
 [lints]
 workspace = true
