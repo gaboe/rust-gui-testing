@@ -101,7 +101,11 @@ What a step requires, for both drivers:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo dylint --all
 cargo test --workspace --locked
 ```
 
 The workspace lints are copied from gmac. `clippy.toml` and `deny.toml` too.
+
+`cargo dylint --all` runs the gmac lint `large_file`, which denies a production `.rs` file over
+800 lines. Install the tools once: `cargo install --locked cargo-dylint@6.6.0 dylint-link@6.6.0`.
