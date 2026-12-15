@@ -11,6 +11,7 @@ repository = "https://github.com/gaboe/rust-gui-testing"
 # Rust quality floor copied from gmac (ohmyrust skill). Each crate opts in with [lints] workspace = true.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 
 [workspace.lints.clippy]
 allow_attributes_without_reason = "deny"
@@ -29,3 +30,8 @@ unwrap_used = "deny"
 
 [profile.release]
 strip = true
+
+# Custom lints of the gmac fork of ohmyrust: `large_file` denies a production file over 800 lines.
+# Run `cargo dylint --all` (install: `cargo install --locked cargo-dylint@6.6.0 dylint-link@6.6.0`).
+[workspace.metadata.dylint]
+libraries = [{ git = "https://github.com/gaboe/ohmyrust", branch = "gmac", pattern = "lints/gmac_lints" }]
