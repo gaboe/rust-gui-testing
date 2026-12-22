@@ -22,7 +22,7 @@ Done when the script exits 0, the tree shows the expected state of the changed e
 
 - **GPUI:** add `rust-gui-testing-gpui` with `default-features = false` as a normal dependency (probes cost nothing then) and `rust-gui-testing-gpui` + `rust-gui-testing-core` as dev-dependencies. Tag what an agent must find: `.probe("id")`, or `.probe(|| format!("row-{pid}"))` for dynamic ids; add `role("textbox")` and `value(..)` to text inputs, `disabled()` to disabled controls, `scroll_y()`/`scroll_x()` plus `scroll_offset_with(|| { let handle = handle.clone(); move || handle.offset() })` to scroll containers (the closure runs only while a frame records, so an app build clones nothing; `scroll_offset(closure)` still works but builds its closure in every frame). Copy gtop's `crates/gtop/src/gui_check.rs` shape: a test that returns unless its two env vars are set, builds the app's root view on `HeadlessAppContext`, and calls `rust_gui_testing_core::run`.
 - **nsh:** the tree comes from nsh's own screen model; no tags needed. Use `rust-gui-testing-nsh` with the app's nsh version; nsh has no headless renderer, so no PNG.
-- The rust-gui-testing GPUI crate pins `gpui-pre`, `gpui-pre-platform` and `gpui-pre-apple` at `=0.3.16` (the matching GPUI Kit is `gpui-component` / `gpui-base` / `gpui-kit-assets` `=0.13.0`); the app must use the same versions.
+- The rust-gui-testing GPUI crate pins exact GPUI versions; the app must use the same ones. Read them in `crates/rust-gui-testing-gpui/Cargo.toml` of the pinned `rev`.
 
 ## Traps
 
